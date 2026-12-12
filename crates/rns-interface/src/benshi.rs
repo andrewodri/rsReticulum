@@ -274,6 +274,77 @@ impl FragmentReassembler {
     }
 }
 
+/// GAIA frame start byte, used to wrap messages on Bluetooth Classic (SPP).
+pub const GAIA_START: u8 = 0xFF;
+pub const GAIA_VERSION: u8 = 0x01;
+const GAIA_FLAG_CHECKSUM: u8 = 0x01;
+
+/// Wrap one message for SPP: `FF 01 <flags> <body len> <message>`. The length
+/// byte counts only the body after the 4-byte message header.
+pub fn gaia_frame(msg: &Message) -> Option<Vec<u8>> {
+    let data = msg.to_bytes();
+    let body_len = u8::try_from(data.len() - HEADER_LEN).ok()?;
+    let mut out = Vec::with_capacity(4 + data.len());
+    out.extend_from_slice(&[GAIA_START, GAIA_VERSION, 0, body_len]);
+    out.extend_from_slice(&data);
+    Some(out)
+}
+
+/// What a [`GaiaDecoder`] found in the byte stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GaiaItem {
+    /// A whole message (header plus body) from one GAIA frame.
+    Message(Vec<u8>),
+    /// Bytes that are not part of a GAIA frame, such as KISS traffic that
+    /// some radios interleave on the same SPP channel.
+    Other(Vec<u8>),
+}
+
+/// Streaming GAIA deframer for SPP reads, which split frames arbitrarily.
+#[derive(Debug, Default)]
+pub struct GaiaDecoder {
+    buf: Vec<u8>,
+}
+
+impl GaiaDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Vec<GaiaItem> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            let skip = self
+                .buf
+                .iter()
+                .position(|&b| b == GAIA_START)
+                .unwrap_or(self.buf.len());
+            if skip > 0 {
+                out.push(GaiaItem::Other(self.buf.drain(..skip).collect()));
+            }
+            if self.buf.len() < 4 {
+                return out;
+            }
+            if self.buf[1] != GAIA_VERSION {
+                out.push(GaiaItem::Other(self.buf.drain(..1).collect()));
+                continue;
+            }
+            let mut total = 4 + HEADER_LEN + usize::from(self.buf[3]);
+            if self.buf[2] & GAIA_FLAG_CHECKSUM != 0 {
+                total += 1;
+            }
+            if self.buf.len() < total {
+                return out;
+            }
+            let frame: Vec<u8> = self.buf.drain(..total).collect();
+            out.push(GaiaItem::Message(
+                frame[4..4 + HEADER_LEN + usize::from(frame[3])].to_vec(),
+            ));
+        }
+    }
+}
+
 /// The parts of `GET_DEV_INFO` that matter for choosing a data path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevInfo {
@@ -381,6 +452,48 @@ mod tests {
         assert_eq!(msg.data_rxd(), Some(frag));
         let other = Message::basic(CMD_EVENT_NOTIFICATION, vec![EVENT_HT_STATUS_CHANGED, 0]);
         assert_eq!(other.data_rxd(), None);
+    }
+
+    #[test]
+    fn gaia_frame_matches_benlink_layout() {
+        assert_eq!(
+            gaia_frame(&Message::get_dev_info()).unwrap(),
+            [0xFF, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x04, 0x03]
+        );
+    }
+
+    #[test]
+    fn gaia_decoder_handles_splits_and_interleaved_bytes() {
+        let reply = Message {
+            group: GROUP_BASIC,
+            is_reply: true,
+            command: CMD_GET_DEV_INFO,
+            body: vec![0, 1, 2, 3],
+        };
+        let mut stream = vec![0xC0, 0x00, 0x41, 0xC0];
+        stream.extend(gaia_frame(&reply).unwrap());
+        let mut d = GaiaDecoder::new();
+        let mut items = Vec::new();
+        for b in stream.chunks(3) {
+            items.extend(d.feed(b));
+        }
+        let msgs: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                GaiaItem::Message(m) => Some(Message::parse(m).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, vec![reply]);
+        let other: Vec<u8> = items
+            .iter()
+            .filter_map(|i| match i {
+                GaiaItem::Other(o) => Some(o.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(other, [0xC0, 0x00, 0x41, 0xC0]);
     }
 
     #[test]

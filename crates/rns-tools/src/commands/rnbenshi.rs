@@ -4,8 +4,11 @@
 //! This is a bring-up tool for the Benshi interface work, not a Reticulum
 //! interface. It scans, dumps GATT, asks the radio for its device info,
 //! listens for packets on both data paths, and sends test AX.25 UI frames.
+//! The `spp` mode checks the Bluetooth Classic serial port instead (macOS,
+//! Linux, Android; iOS cannot open SPP to non-MFi radios).
 
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -18,7 +21,7 @@ use futures::StreamExt;
 use uuid::Uuid;
 
 use rns_interface::ax25kiss::{build_ax25_header, parse_callsign_ssid};
-use rns_interface::benshi::{self, DevInfo, FragmentReassembler, Message};
+use rns_interface::benshi::{self, DevInfo, FragmentReassembler, GaiaDecoder, GaiaItem, Message};
 use rns_interface::kiss::{self, KissDeframer};
 
 #[derive(Parser)]
@@ -53,6 +56,16 @@ enum Cmd {
         device: String,
         /// Seconds to listen (0 = until Ctrl-C)
         #[arg(long, default_value_t = 0)]
+        secs: u64,
+    },
+    /// Read-only check over Bluetooth Classic SPP (a /dev/cu.* serial port):
+    /// send GET_DEV_INFO and READ_BSS_SETTINGS and decode the replies.
+    /// With no port, lists serial ports.
+    Spp {
+        /// Serial port, e.g. /dev/cu.RT-660
+        port: Option<String>,
+        /// Seconds to wait for each reply
+        #[arg(long, default_value_t = 5)]
         secs: u64,
     },
     /// Transmit AX.25 UI frames carrying a test payload
@@ -116,6 +129,12 @@ pub fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    if let Cmd::Spp { port, secs } = &args.command {
+        let (port, secs) = (port.clone(), *secs);
+        return tokio::task::spawn_blocking(move || spp(port, Duration::from_secs(secs)))
+            .await
+            .map_err(err("SPP task"))?;
+    }
     let manager = Manager::new().await.map_err(err("BLE manager"))?;
     let adapter = manager
         .adapters()
@@ -139,6 +158,7 @@ async fn run(args: Args) -> Result<(), String> {
             let _ = p.disconnect().await;
             r
         }
+        Cmd::Spp { .. } => unreachable!("handled above"),
         Cmd::Send {
             device,
             callsign,
@@ -589,6 +609,118 @@ async fn send_frame(
             );
         }
     }
+    Ok(())
+}
+
+fn spp(port: Option<String>, wait: Duration) -> Result<(), String> {
+    let Some(port) = port else {
+        let ports = serialport::available_ports().map_err(err("list serial ports"))?;
+        if ports.is_empty() {
+            println!("no serial ports found; pair the radio in System Settings > Bluetooth first");
+        }
+        for p in ports {
+            println!("{}", p.port_name);
+        }
+        return Ok(());
+    };
+    log!("opening {port}…");
+    let mut sp = serialport::new(&port, 115_200)
+        .timeout(Duration::from_millis(200))
+        .open()
+        .map_err(|e| format!("open {port}: {e} (is the radio paired, powered on and not connected to the phone app?)"))?;
+    log!("opened");
+    let mut decoder = GaiaDecoder::new();
+    let mut kiss = KissDeframer::new();
+    let mut pass = true;
+    let requests = [
+        (Message::get_dev_info(), "GET_DEV_INFO"),
+        (
+            Message::basic(benshi::CMD_READ_BSS_SETTINGS, Vec::new()),
+            "READ_BSS_SETTINGS",
+        ),
+    ];
+    for (msg, name) in requests {
+        let frame = benshi::gaia_frame(&msg).ok_or("message too long for a GAIA frame")?;
+        log!("spp > {} ({name})", hex::encode(&frame));
+        sp.write_all(&frame).map_err(err("SPP write"))?;
+        let deadline = Instant::now() + wait;
+        let mut reply = None;
+        let mut buf = [0u8; 512];
+        while reply.is_none() && Instant::now() < deadline {
+            let n = match sp.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                Err(e) => return Err(format!("SPP read: {e}")),
+            };
+            log!("spp < {}", hex::encode(&buf[..n]));
+            for item in decoder.feed(&buf[..n]) {
+                match item {
+                    GaiaItem::Message(bytes) => {
+                        let Some(m) = Message::parse(&bytes) else {
+                            continue;
+                        };
+                        if m.is_reply && m.group == msg.group && m.command == msg.command {
+                            reply = Some(m);
+                        } else {
+                            log!(
+                                "other message: group {} cmd {} reply {}: {}",
+                                m.group,
+                                m.command,
+                                m.is_reply,
+                                hex::encode(&m.body)
+                            );
+                        }
+                    }
+                    GaiaItem::Other(bytes) => {
+                        for (cmd, payload) in kiss.feed(&bytes) {
+                            log!(
+                                "interleaved KISS frame cmd 0x{cmd:02x}: {}",
+                                describe_ax25(&payload)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        match (name, reply) {
+            ("GET_DEV_INFO", None) => {
+                pass = false;
+                println!("FAIL {name}: no reply within {}s", wait.as_secs());
+            }
+            (_, None) => println!("INFO {name}: no reply within {}s", wait.as_secs()),
+            ("GET_DEV_INFO", Some(r)) => match DevInfo::parse_reply(&r.body) {
+                Ok(i) => println!(
+                    "PASS GET_DEV_INFO: vendor {} product 0x{:04x} hw {} firmware {} channels {}",
+                    i.vendor_id, i.product_id, i.hw_ver, i.soft_ver, i.channel_count
+                ),
+                Err(st) => {
+                    pass = false;
+                    println!(
+                        "FAIL GET_DEV_INFO: radio replied {st:?} ({})",
+                        hex::encode(&r.body)
+                    );
+                }
+            },
+            (_, Some(r)) => println!(
+                "{} {name}: status {:?}, body {}",
+                if r.reply_status().is_some_and(|s| s.is_success()) {
+                    "PASS"
+                } else {
+                    "INFO"
+                },
+                r.reply_status(),
+                hex::encode(&r.body)
+            ),
+        }
+    }
+    println!(
+        "{}",
+        if pass {
+            "SPP command channel works"
+        } else {
+            "SPP command channel did not answer as expected"
+        }
+    );
     Ok(())
 }
 
