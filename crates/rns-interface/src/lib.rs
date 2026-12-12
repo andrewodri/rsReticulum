@@ -14,6 +14,7 @@ mod apple_objc;
 pub mod auto;
 pub mod ax25kiss;
 pub mod backbone;
+pub mod benshi;
 #[cfg(all(feature = "ble", any(target_os = "ios", target_os = "macos")))]
 pub mod ble_central_apple;
 #[cfg(all(feature = "ble", any(target_os = "ios", target_os = "macos")))]

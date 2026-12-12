@@ -2056,8 +2056,10 @@ name = "rns-tools"
 version = "1.5.2"
 dependencies = [
  "base64",
+ "btleplug",
  "bytes",
  "clap",
+ "futures",
  "hex",
  "nix 0.29.0",
  "rmp-serde",
@@ -2078,6 +2080,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "uuid",
  "zip",
 ]
 

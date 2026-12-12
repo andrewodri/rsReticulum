@@ -14,7 +14,7 @@ hardware = ["dep:rns-ratkey"]
 # Firmware download and archive reading for rnodeconf-rs -u / -f.
 rnodeconf-firmware = ["dep:ureq", "dep:zip"]
 # Bluetooth: BLEPeerInterface and ble:// RNode ports. Linux needs libdbus-1.
-ble = ["rns-runtime/ble", "rns-interface/ble"]
+ble = ["rns-runtime/ble", "rns-interface/ble", "dep:btleplug", "dep:futures", "dep:uuid"]
 
 [dependencies]
 rns-runtime = { workspace = true, features = ["serial"] }
@@ -40,6 +40,9 @@ bytes = { workspace = true }
 sha2 = { workspace = true }
 rsa = "0.9"
 ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
+btleplug = { version = "=0.13.4", optional = true }
+futures = { version = "0.3", optional = true }
+uuid = { version = "1", optional = true }
 zip = { version = "9", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [[bin]]
@@ -85,3 +88,9 @@ path = "src/bin/rnpkg-rs.rs"
 [[bin]]
 name = "rnx-rs"
 path = "src/bin/rnx-rs.rs"
+
+# Benshi radio BLE bring-up probe; needs `--features ble`.
+[[bin]]
+name = "rnbenshi-rs"
+path = "src/bin/rnbenshi-rs.rs"
+required-features = ["ble"]
