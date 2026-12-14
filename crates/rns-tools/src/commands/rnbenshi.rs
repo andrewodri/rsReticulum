@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use futures::StreamExt;
 use uuid::Uuid;
 
-use rns_interface::ax25kiss::{build_ax25_header, parse_callsign_ssid};
+use rns_interface::ax25kiss::parse_callsign_ssid;
 use rns_interface::benshi::{self, DevInfo, FragmentReassembler, Message};
 use rns_interface::kiss::{self, KissDeframer};
 
@@ -65,8 +65,12 @@ enum Cmd {
         /// Which path to transmit on
         #[arg(long, value_enum, default_value_t = Path::Command)]
         via: Path,
-        /// Payload text
-        #[arg(long, default_value = "rnbenshi-rs test")]
+        /// Digipeater path, comma separated (e.g. WIDE1-1); empty for none
+        #[arg(long, default_value = "WIDE1-1")]
+        path: String,
+        /// Payload text. The default is an APRS status report (leading '>'),
+        /// so iGates pass it to APRS-IS and it shows up on aprs.fi.
+        #[arg(long, default_value = ">rnbenshi-rs BLE TX test")]
         text: String,
         /// Number of frames
         #[arg(short = 'n', long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
@@ -149,13 +153,20 @@ async fn run(args: Args) -> Result<(), String> {
             device,
             callsign,
             via,
+            path,
             text,
             count,
             interval,
             linger,
         } => {
-            let (call, ssid) = parse_callsign_ssid(&callsign)?;
-            let mut frame = build_ax25_header(b"APZRNS", 0, call.as_bytes(), ssid).to_vec();
+            let src = parse_callsign_ssid(&callsign)?;
+            let digis = path
+                .split(',')
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(parse_callsign_ssid)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut frame = ax25_ui_header(("APZRNS", 0), (&src.0, src.1), &digis);
             frame.extend_from_slice(text.as_bytes());
             let p = connect(&adapter, &device, scan).await?;
             let plan = SendPlan {
@@ -686,6 +697,26 @@ async fn send_next_fragment(
     Ok(Some(Instant::now()))
 }
 
+/// AX.25 UI header with an optional digipeater path (unlike
+/// `ax25kiss::build_ax25_header`, which has none).
+fn ax25_ui_header(dst: (&str, u8), src: (&str, u8), digis: &[(String, u8)]) -> Vec<u8> {
+    fn push(out: &mut Vec<u8>, call: &str, ssid: u8, last: bool) {
+        let call = call.as_bytes();
+        for i in 0..6 {
+            out.push(call.get(i).copied().unwrap_or(b' ') << 1);
+        }
+        out.push(0x60 | ((ssid & 0x0F) << 1) | u8::from(last));
+    }
+    let mut out = Vec::with_capacity(16 + 7 * digis.len());
+    push(&mut out, dst.0, dst.1, false);
+    push(&mut out, src.0, src.1, digis.is_empty());
+    for (i, (call, ssid)) in digis.iter().enumerate() {
+        push(&mut out, call, *ssid, i + 1 == digis.len());
+    }
+    out.extend_from_slice(&[0x03, 0xF0]);
+    out
+}
+
 /// One-line summary of an AX.25 frame, or hex if it does not look like one.
 fn describe_ax25(frame: &[u8]) -> String {
     fn addr(b: &[u8]) -> String {
@@ -739,6 +770,7 @@ fn describe_ax25(frame: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rns_interface::ax25kiss::build_ax25_header;
 
     #[test]
     fn describes_a_ui_frame() {
@@ -749,5 +781,16 @@ mod tests {
             "VA3XYZ-7 > APZRNS ctrl 0x03 pid 0xf0, 5 info bytes: \"hello\""
         );
         assert!(describe_ax25(&[1, 2]).starts_with("2 bytes"));
+        // Without a path the header matches the existing AX.25 helper.
+        assert_eq!(
+            ax25_ui_header(("APZRNS", 0), ("VA3XYZ", 7), &[]),
+            build_ax25_header(b"APZRNS", 0, b"VA3XYZ", 7).to_vec()
+        );
+        let mut g = ax25_ui_header(("APZRNS", 0), ("VA3XYZ", 0), &[("WIDE1".into(), 1)]);
+        g.extend_from_slice(b">hi");
+        assert_eq!(
+            describe_ax25(&g),
+            "VA3XYZ > APZRNS via WIDE1-1 ctrl 0x03 pid 0xf0, 3 info bytes: \">hi\""
+        );
     }
 }
