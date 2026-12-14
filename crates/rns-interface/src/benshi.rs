@@ -279,6 +279,52 @@ impl FragmentReassembler {
     }
 }
 
+/// The flags of an HT status record that matter for packet work: whether the
+/// radio is transmitting, and whether the channel is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtStatus {
+    pub power_on: bool,
+    pub in_tx: bool,
+    pub squelch_open: bool,
+    pub in_rx: bool,
+    /// 0..=15, present in the extended form.
+    pub rssi: Option<u8>,
+}
+
+impl HtStatus {
+    /// Parse the status bytes (the body of an `HT_STATUS_CHANGED` event after
+    /// its event-type byte, or a `GET_HT_STATUS` reply after its status byte).
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let first = *b.first()?;
+        b.get(1)?;
+        Some(Self {
+            power_on: first & 0x80 != 0,
+            in_tx: first & 0x40 != 0,
+            squelch_open: first & 0x20 != 0,
+            in_rx: first & 0x10 != 0,
+            rssi: b.get(2).map(|x| x >> 4),
+        })
+    }
+
+    /// Clear to transmit: not already transmitting or receiving.
+    pub fn channel_clear(&self) -> bool {
+        !self.in_tx && !self.in_rx && self.rssi.unwrap_or(0) == 0
+    }
+}
+
+impl Message {
+    /// If this is an `HT_STATUS_CHANGED` event, its status.
+    pub fn ht_status_event(&self) -> Option<HtStatus> {
+        if self.group != GROUP_BASIC || self.is_reply || self.command != CMD_EVENT_NOTIFICATION {
+            return None;
+        }
+        match self.body.split_first() {
+            Some((&EVENT_HT_STATUS_CHANGED, rest)) => HtStatus::parse(rest),
+            _ => None,
+        }
+    }
+}
+
 /// The parts of `GET_DEV_INFO` that matter for choosing a data path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevInfo {
@@ -392,6 +438,18 @@ mod tests {
         );
         let other = Message::basic(CMD_EVENT_NOTIFICATION, vec![EVENT_HT_STATUS_CHANGED, 0]);
         assert_eq!(other.data_rxd(), None);
+    }
+
+    #[test]
+    fn ht_status_event_from_rt660() {
+        // Captured from an RT-660 right after registering HT_STATUS_CHANGED.
+        let m = Message::parse(&[0x00, 0x02, 0x00, 0x09, 0x01, 0x80, 0x01, 0x00, 0x00]).unwrap();
+        let st = m.ht_status_event().unwrap();
+        assert!(st.power_on && !st.in_tx && !st.in_rx);
+        assert_eq!(st.rssi, Some(0));
+        assert!(st.channel_clear());
+        let tx = HtStatus::parse(&[0xC0, 0x01]).unwrap();
+        assert!(tx.in_tx && !tx.channel_clear());
     }
 
     #[test]

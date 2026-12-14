@@ -614,6 +614,14 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
                         if let Some(pkt) = reasm.push(&frag) {
                             log!("TNC packet: {}", describe_ax25(&pkt));
                         }
+                    } else if let Some(st) = m.ht_status_event() {
+                        log!(
+                            "status: {}{}{} rssi {:?}",
+                            if st.in_tx { "TRANSMITTING" } else { "idle" },
+                            if st.in_rx { ", receiving" } else { "" },
+                            if st.squelch_open { ", squelch open" } else { "" },
+                            st.rssi
+                        );
                     } else if m.is_reply && m.command == benshi::CMD_HT_SEND_DATA {
                         let took = in_flight.take().map(|t| t.elapsed().as_millis());
                         log!("HT_SEND_DATA reply {:?} after {:?} ms", m.reply_status(), took);
