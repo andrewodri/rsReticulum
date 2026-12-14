@@ -522,14 +522,16 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
             .await
             .map_err(err("subscribe command indicate"))?;
         log!("subscribed to Benshi command indications");
-        // benlink notes that HT_STATUS_CHANGED also turns on DATA_RXD; ask for both.
-        for ev in [benshi::EVENT_HT_STATUS_CHANGED, benshi::EVENT_DATA_RXD] {
-            let m = Message::register_notification(ev);
-            p.write(wr, &m.to_bytes(), WriteType::WithResponse)
-                .await
-                .map_err(err("register notification"))?;
-            log!("cmd > {} (register event {ev})", hex::encode(m.to_bytes()));
-        }
+        // Registering HT_STATUS_CHANGED also turns on DATA_RXD; the RT-660
+        // rejects registering DATA_RXD by itself (INVALID_PARAMETER).
+        let m = Message::register_notification(benshi::EVENT_HT_STATUS_CHANGED);
+        p.write(wr, &m.to_bytes(), WriteType::WithResponse)
+            .await
+            .map_err(err("register notification"))?;
+        log!(
+            "cmd > {} (register HT_STATUS_CHANGED)",
+            hex::encode(m.to_bytes())
+        );
     }
     if kiss_rx.is_none() && cmd_ind.is_none() {
         return Err("radio offers neither the BLE KISS nor the Benshi command service".into());
