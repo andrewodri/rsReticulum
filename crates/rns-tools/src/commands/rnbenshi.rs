@@ -4,11 +4,8 @@
 //! This is a bring-up tool for the Benshi interface work, not a Reticulum
 //! interface. It scans, dumps GATT, asks the radio for its device info,
 //! listens for packets on both data paths, and sends test AX.25 UI frames.
-//! The `spp` mode checks the Bluetooth Classic serial port instead (macOS,
-//! Linux, Android; iOS cannot open SPP to non-MFi radios).
 
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
 use std::process;
 use std::time::{Duration, Instant};
 
@@ -21,7 +18,7 @@ use futures::StreamExt;
 use uuid::Uuid;
 
 use rns_interface::ax25kiss::{build_ax25_header, parse_callsign_ssid};
-use rns_interface::benshi::{self, DevInfo, FragmentReassembler, GaiaDecoder, GaiaItem, Message};
+use rns_interface::benshi::{self, DevInfo, FragmentReassembler, Message};
 use rns_interface::kiss::{self, KissDeframer};
 
 #[derive(Parser)]
@@ -58,16 +55,6 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         secs: u64,
     },
-    /// Read-only check over Bluetooth Classic SPP (a /dev/cu.* serial port):
-    /// send GET_DEV_INFO and READ_BSS_SETTINGS and decode the replies.
-    /// With no port, lists serial ports.
-    Spp {
-        /// Serial port, e.g. /dev/cu.RT-660
-        port: Option<String>,
-        /// Seconds to wait for each reply
-        #[arg(long, default_value_t = 5)]
-        secs: u64,
-    },
     /// Transmit AX.25 UI frames carrying a test payload
     Send {
         device: String,
@@ -100,6 +87,11 @@ enum Path {
     Command,
 }
 
+/// Product names of Benshi-family radios (substring match, upper case).
+const RADIO_NAMES: &[&str] = &[
+    "RT-660", "VR-N76", "VR-N75", "VR-N7500", "UV-PRO", "UV-50PRO", "GA-5WB",
+];
+
 fn uuid(s: &str) -> Uuid {
     Uuid::parse_str(s).expect("constant UUID")
 }
@@ -129,12 +121,6 @@ pub fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
-    if let Cmd::Spp { port, secs } = &args.command {
-        let (port, secs) = (port.clone(), *secs);
-        return tokio::task::spawn_blocking(move || spp(port, Duration::from_secs(secs)))
-            .await
-            .map_err(err("SPP task"))?;
-    }
     let manager = Manager::new().await.map_err(err("BLE manager"))?;
     let adapter = manager
         .adapters()
@@ -158,7 +144,6 @@ async fn run(args: Args) -> Result<(), String> {
             let _ = p.disconnect().await;
             r
         }
-        Cmd::Spp { .. } => unreachable!("handled above"),
         Cmd::Send {
             device,
             callsign,
@@ -211,11 +196,17 @@ async fn scan_cmd(adapter: &Adapter, dur: Duration, all: bool) -> Result<(), Str
         let has_kiss = props.services.contains(&kiss);
         let has_cmd = props.services.contains(&cmd);
         let name = props.local_name.clone().unwrap_or_default();
+        // CoreBluetooth often hides the radio's 128-bit service until connect,
+        // so a known product name is the other way to spot one.
+        let by_name = RADIO_NAMES.iter().any(|k| name.to_uppercase().contains(k));
         if !all && !has_kiss && !has_cmd && name.is_empty() {
             continue;
         }
         shown += 1;
         let mut tags = Vec::new();
+        if by_name && !has_cmd {
+            tags.push("RADIO-NAME");
+        }
         if has_cmd {
             tags.push("BENSHI-CMD");
         }
@@ -493,6 +484,10 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
     let mut unknown_cmds = BTreeSet::new();
 
     let mut sent = 0u32;
+    // Command path: one HT_SEND_DATA fragment in flight, the next one sent when
+    // the radio replies, as HT Commander does.
+    let mut queue: std::collections::VecDeque<benshi::TncFragment> = Default::default();
+    let mut in_flight: Option<Instant> = None;
     let mut next_send = tokio::time::Instant::now() + Duration::from_millis(500);
     let total = plan.as_ref().map(|pl| pl.count).unwrap_or(0);
     let mut end = if secs == 0 && plan.is_none() {
@@ -513,7 +508,10 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
             _ = tokio::time::sleep_until(next_send), if send_due => {
                 let pl = plan.as_ref().unwrap();
                 sent += 1;
-                send_frame(p, pl, kiss_tx.as_ref(), cmd_wr.as_ref(), sent).await?;
+                send_frame(p, pl, kiss_tx.as_ref(), cmd_wr.as_ref(), sent, &mut queue).await?;
+                if in_flight.is_none() {
+                    in_flight = send_next_fragment(p, cmd_wr.as_ref(), &mut queue).await?;
+                }
                 if sent == total {
                     end = Some(tokio::time::Instant::now() + Duration::from_secs(secs));
                 } else {
@@ -545,6 +543,10 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
                         if let Some(pkt) = reasm.push(&frag) {
                             log!("TNC packet: {}", describe_ax25(&pkt));
                         }
+                    } else if m.is_reply && m.command == benshi::CMD_HT_SEND_DATA {
+                        let took = in_flight.take().map(|t| t.elapsed().as_millis());
+                        log!("HT_SEND_DATA reply {:?} after {:?} ms", m.reply_status(), took);
+                        in_flight = send_next_fragment(p, cmd_wr.as_ref(), &mut queue).await?;
                     } else if m.is_reply {
                         log!("cmd < reply to {} status {:?}: {}", m.command, m.reply_status(), hex::encode(&m.body));
                     } else {
@@ -567,6 +569,7 @@ async fn send_frame(
     kiss_tx: Option<&Characteristic>,
     cmd_wr: Option<&Characteristic>,
     n: u32,
+    queue: &mut std::collections::VecDeque<benshi::TncFragment>,
 ) -> Result<(), String> {
     match pl.via {
         Path::Kiss => {
@@ -587,141 +590,40 @@ async fn send_frame(
             );
         }
         Path::Command => {
-            let wr = cmd_wr.ok_or("radio has no Benshi command service; try --via kiss")?;
-            let started = Instant::now();
-            let frags = benshi::fragment_packet(&pl.frame, benshi::MAX_TNC_FRAGMENT);
-            for f in &frags {
-                let m = Message::ht_send_data(f);
-                p.write(wr, &m.to_bytes(), WriteType::WithResponse)
-                    .await
-                    .map_err(err("HT_SEND_DATA write"))?;
-                log!(
-                    "cmd > {} (HT_SEND_DATA frag {})",
-                    hex::encode(m.to_bytes()),
-                    f.fragment_id
-                );
+            if cmd_wr.is_none() {
+                return Err("radio has no Benshi command service; try --via kiss".into());
             }
+            let frags = benshi::fragment_packet(&pl.frame, benshi::MAX_TNC_FRAGMENT);
             log!(
-                "frame {n}: {} bytes in {} fragment(s), writes acknowledged in {} ms (watch for the HT_SEND_DATA reply status)",
+                "frame {n}: {} bytes queued as {} HT_SEND_DATA fragment(s)",
                 pl.frame.len(),
-                frags.len(),
-                started.elapsed().as_millis()
+                frags.len()
             );
+            queue.extend(frags);
         }
     }
     Ok(())
 }
 
-fn spp(port: Option<String>, wait: Duration) -> Result<(), String> {
-    let Some(port) = port else {
-        let ports = serialport::available_ports().map_err(err("list serial ports"))?;
-        if ports.is_empty() {
-            println!("no serial ports found; pair the radio in System Settings > Bluetooth first");
-        }
-        for p in ports {
-            println!("{}", p.port_name);
-        }
-        return Ok(());
+/// Write the next queued fragment, if any; returns when it went out.
+async fn send_next_fragment(
+    p: &Peripheral,
+    cmd_wr: Option<&Characteristic>,
+    queue: &mut std::collections::VecDeque<benshi::TncFragment>,
+) -> Result<Option<Instant>, String> {
+    let (Some(wr), Some(f)) = (cmd_wr, queue.pop_front()) else {
+        return Ok(None);
     };
-    log!("opening {port}…");
-    let mut sp = serialport::new(&port, 115_200)
-        .timeout(Duration::from_millis(200))
-        .open()
-        .map_err(|e| format!("open {port}: {e} (is the radio paired, powered on and not connected to the phone app?)"))?;
-    log!("opened");
-    let mut decoder = GaiaDecoder::new();
-    let mut kiss = KissDeframer::new();
-    let mut pass = true;
-    let requests = [
-        (Message::get_dev_info(), "GET_DEV_INFO"),
-        (
-            Message::basic(benshi::CMD_READ_BSS_SETTINGS, Vec::new()),
-            "READ_BSS_SETTINGS",
-        ),
-    ];
-    for (msg, name) in requests {
-        let frame = benshi::gaia_frame(&msg).ok_or("message too long for a GAIA frame")?;
-        log!("spp > {} ({name})", hex::encode(&frame));
-        sp.write_all(&frame).map_err(err("SPP write"))?;
-        let deadline = Instant::now() + wait;
-        let mut reply = None;
-        let mut buf = [0u8; 512];
-        while reply.is_none() && Instant::now() < deadline {
-            let n = match sp.read(&mut buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
-                Err(e) => return Err(format!("SPP read: {e}")),
-            };
-            log!("spp < {}", hex::encode(&buf[..n]));
-            for item in decoder.feed(&buf[..n]) {
-                match item {
-                    GaiaItem::Message(bytes) => {
-                        let Some(m) = Message::parse(&bytes) else {
-                            continue;
-                        };
-                        if m.is_reply && m.group == msg.group && m.command == msg.command {
-                            reply = Some(m);
-                        } else {
-                            log!(
-                                "other message: group {} cmd {} reply {}: {}",
-                                m.group,
-                                m.command,
-                                m.is_reply,
-                                hex::encode(&m.body)
-                            );
-                        }
-                    }
-                    GaiaItem::Other(bytes) => {
-                        for (cmd, payload) in kiss.feed(&bytes) {
-                            log!(
-                                "interleaved KISS frame cmd 0x{cmd:02x}: {}",
-                                describe_ax25(&payload)
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        match (name, reply) {
-            ("GET_DEV_INFO", None) => {
-                pass = false;
-                println!("FAIL {name}: no reply within {}s", wait.as_secs());
-            }
-            (_, None) => println!("INFO {name}: no reply within {}s", wait.as_secs()),
-            ("GET_DEV_INFO", Some(r)) => match DevInfo::parse_reply(&r.body) {
-                Ok(i) => println!(
-                    "PASS GET_DEV_INFO: vendor {} product 0x{:04x} hw {} firmware {} channels {}",
-                    i.vendor_id, i.product_id, i.hw_ver, i.soft_ver, i.channel_count
-                ),
-                Err(st) => {
-                    pass = false;
-                    println!(
-                        "FAIL GET_DEV_INFO: radio replied {st:?} ({})",
-                        hex::encode(&r.body)
-                    );
-                }
-            },
-            (_, Some(r)) => println!(
-                "{} {name}: status {:?}, body {}",
-                if r.reply_status().is_some_and(|s| s.is_success()) {
-                    "PASS"
-                } else {
-                    "INFO"
-                },
-                r.reply_status(),
-                hex::encode(&r.body)
-            ),
-        }
-    }
-    println!(
-        "{}",
-        if pass {
-            "SPP command channel works"
-        } else {
-            "SPP command channel did not answer as expected"
-        }
+    let m = Message::ht_send_data(&f);
+    p.write(wr, &m.to_bytes(), WriteType::WithResponse)
+        .await
+        .map_err(err("HT_SEND_DATA write"))?;
+    log!(
+        "cmd > {} (HT_SEND_DATA frag {})",
+        hex::encode(m.to_bytes()),
+        f.fragment_id
     );
-    Ok(())
+    Ok(Some(Instant::now()))
 }
 
 /// One-line summary of an AX.25 frame, or hex if it does not look like one.
