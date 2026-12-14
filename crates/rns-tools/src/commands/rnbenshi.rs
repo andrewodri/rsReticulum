@@ -10,7 +10,8 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use btleplug::api::{
-    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _,
+    RetrievePeripheralsOptions, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -237,13 +238,69 @@ async fn scan_cmd(adapter: &Adapter, dur: Duration, all: bool) -> Result<(), Str
     Ok(())
 }
 
+/// Whether a peripheral matches the user's target by identifier, address or
+/// name. Advertised names are often truncated ("RT-6" for "RT-660"), so a
+/// short name that is a prefix of the target also matches.
+async fn matches(p: &Peripheral, want: &str) -> bool {
+    let props = p.properties().await.ok().flatten();
+    let name = props
+        .as_ref()
+        .and_then(|pr| pr.local_name.clone())
+        .unwrap_or_default()
+        .to_lowercase();
+    let addr = props.map(|pr| pr.address.to_string().to_lowercase());
+    p.id().to_string().to_lowercase() == want
+        || addr.as_deref() == Some(want)
+        || (!name.is_empty() && name.contains(want))
+        || (name.len() >= 3 && want.starts_with(&name))
+}
+
+/// A radio that is bonded and already connected to the OS stops advertising,
+/// so a scan never sees it. Ask the OS for connected radios first, and for a
+/// known identifier (CoreBluetooth only).
+async fn retrieve_known(adapter: &Adapter, want: &str) -> Option<Peripheral> {
+    let mut opts = RetrievePeripheralsOptions {
+        identifiers: None,
+        services: Some(vec![
+            uuid(benshi::COMMAND_SERVICE_UUID),
+            uuid(benshi::KISS_SERVICE_UUID),
+        ]),
+    };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Ok(id) = Uuid::parse_str(want) {
+        opts.identifiers = Some(vec![id.into()]);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = &mut opts;
+    let found = match adapter.retrieve_peripherals(opts).await {
+        Ok(found) => found,
+        Err(e) => {
+            log!("OS lookup of known radios unavailable: {e}");
+            return None;
+        }
+    };
+    for p in found {
+        if matches(&p, want).await {
+            return Some(p);
+        }
+    }
+    None
+}
+
 async fn connect(adapter: &Adapter, target: &str, dur: Duration) -> Result<Peripheral, String> {
+    let want = target.to_lowercase();
+    if let Some(p) = retrieve_known(adapter, &want).await {
+        log!(
+            "{} is already known to the OS; connecting without a scan",
+            p.id()
+        );
+        return finish_connect(p).await;
+    }
     adapter
         .start_scan(ScanFilter::default())
         .await
         .map_err(err("start scan"))?;
     log!("looking for \"{target}\"…");
-    let want = target.to_lowercase();
     let deadline = Instant::now() + dur;
     let found = loop {
         let mut hit = None;
@@ -252,17 +309,7 @@ async fn connect(adapter: &Adapter, target: &str, dur: Duration) -> Result<Perip
             .await
             .map_err(err("list peripherals"))?
         {
-            let props = p.properties().await.ok().flatten();
-            let name = props
-                .as_ref()
-                .and_then(|pr| pr.local_name.clone())
-                .unwrap_or_default()
-                .to_lowercase();
-            let addr = props.map(|pr| pr.address.to_string().to_lowercase());
-            if p.id().to_string().to_lowercase() == want
-                || addr.as_deref() == Some(&want)
-                || (!name.is_empty() && name.contains(&want))
-            {
+            if matches(&p, &want).await {
                 hit = Some(p);
                 break;
             }
@@ -273,7 +320,7 @@ async fn connect(adapter: &Adapter, target: &str, dur: Duration) -> Result<Perip
         if Instant::now() >= deadline {
             let _ = adapter.stop_scan().await;
             return Err(format!(
-                "\"{target}\" not seen within {}s. Is the radio's Bluetooth on, and is it not connected to the phone app?",
+                "\"{target}\" not seen within {}s, and the OS has no connected radio by that name. Is the radio's Bluetooth on, and is it not connected to the phone app?",
                 dur.as_secs()
             ));
         }
@@ -281,6 +328,10 @@ async fn connect(adapter: &Adapter, target: &str, dur: Duration) -> Result<Perip
     };
     let _ = adapter.stop_scan().await;
     log!("found {}, connecting…", found.id());
+    finish_connect(found).await
+}
+
+async fn finish_connect(found: Peripheral) -> Result<Peripheral, String> {
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(20), found.connect())
         .await
@@ -292,6 +343,13 @@ async fn connect(adapter: &Adapter, target: &str, dur: Duration) -> Result<Perip
         .map_err(|_| "service discovery timed out after 20s".to_string())?
         .map_err(err("discover services"))?;
     log!("MTU reported by the stack: {}", found.mtu());
+    if let Ok(Some(props)) = found.properties().await {
+        log!(
+            "name {:?}, address {}",
+            props.local_name.unwrap_or_default(),
+            props.address
+        );
+    }
     Ok(found)
 }
 
