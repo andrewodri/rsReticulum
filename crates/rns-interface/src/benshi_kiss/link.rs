@@ -133,10 +133,16 @@ async fn os_connected(adapter: &Adapter, device: Option<&str>) -> Vec<Peripheral
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = device;
-    match adapter.retrieve_peripherals(opts).await {
+    match bounded(
+        "OS lookup",
+        GATT_TIMEOUT,
+        adapter.retrieve_peripherals(opts),
+    )
+    .await
+    {
         Ok(found) => found,
         Err(e) => {
-            tracing::debug!("Benshi: OS lookup of connected radios unavailable: {e}");
+            tracing::info!("Benshi: OS lookup of connected radios unavailable: {e}");
             Vec::new()
         }
     }
@@ -454,15 +460,23 @@ impl Worker {
     }
 
     async fn connect_and_serve(&mut self) -> End {
-        let adapter = match crate::ble_rnode::get_adapter().await {
-            Ok(a) => a,
-            Err(e) => return End::Fault(BenshiFault::Bluetooth(e.to_string())),
-        };
+        let name = self.config.name.clone();
+        tracing::debug!("BenshiKISSInterface[{name}]: acquiring Bluetooth adapter");
+        let adapter =
+            match tokio::time::timeout(CONNECT_TIMEOUT, crate::ble_rnode::get_adapter()).await {
+                Ok(Ok(a)) => a,
+                Ok(Err(e)) => return End::Fault(BenshiFault::Bluetooth(e.to_string())),
+                Err(_) => {
+                    return End::Fault(BenshiFault::Bluetooth("adapter request timed out".into()));
+                }
+            };
+        tracing::debug!("BenshiKISSInterface[{name}]: adapter ready, resolving radio");
         let peripheral =
             match resolve(&adapter, &self.config.device, self.config.scan_timeout).await {
                 Ok(p) => p,
                 Err(f) => return End::Fault(f),
             };
+        tracing::debug!("BenshiKISSInterface[{name}]: radio is {}", peripheral.id());
         self.set_state(BenshiLinkState::Connecting);
         let session = match open_session(peripheral).await {
             Ok(s) => s,
@@ -477,9 +491,9 @@ impl Worker {
 
     async fn serve(&mut self, s: &Session) -> End {
         let mut stream: Pin<Box<dyn Stream<Item = ValueNotification> + Send>> =
-            match s.peripheral.notifications().await {
+            match bounded("notifications", GATT_TIMEOUT, s.peripheral.notifications()).await {
                 Ok(st) => st,
-                Err(e) => return End::Fault(BenshiFault::ConnectFailed(e.to_string())),
+                Err(e) => return End::Fault(BenshiFault::ConnectFailed(e)),
             };
         let has_status = s.cmd_indicate.is_some();
         let mut gate = TxGate::new(&self.config, has_status);
@@ -530,7 +544,10 @@ impl Worker {
                     }
                     if last_link_check.elapsed() >= Duration::from_secs(2) {
                         last_link_check = Instant::now();
-                        if !s.peripheral.is_connected().await.unwrap_or(false) {
+                        let connected = tokio::time::timeout(GATT_TIMEOUT, s.peripheral.is_connected())
+                            .await
+                            .is_ok_and(|r| r.unwrap_or(false));
+                        if !connected {
                             return End::Fault(BenshiFault::Disconnected);
                         }
                     }
