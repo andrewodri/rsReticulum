@@ -7667,6 +7667,8 @@ fn interface_config_name(iface_config: &interface_factory::InterfaceConfig) -> &
         interface_factory::InterfaceConfig::BleRNode(c) => &c.name,
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BlePeer(c) => &c.name,
+        #[cfg(feature = "ble")]
+        interface_factory::InterfaceConfig::BenshiKISS(c) => &c.name,
     }
 }
 
@@ -7704,6 +7706,8 @@ fn interface_config_mode_mut(
         interface_factory::InterfaceConfig::BleRNode(c) => &mut c.mode,
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BlePeer(c) => &mut c.mode,
+        #[cfg(feature = "ble")]
+        interface_factory::InterfaceConfig::BenshiKISS(c) => &mut c.mode,
     }
 }
 
@@ -11376,6 +11380,25 @@ async fn spawn_configured_interface_driver(
             .await
             .map(|spawned| vec![spawned.into()])
             .map_err(|e| format!("BLE RNode: {e}"))
+        }
+        #[cfg(feature = "ble")]
+        interface_factory::InterfaceConfig::BenshiKISS(c) => {
+            let mut config = rns_interface::benshi_kiss::BenshiKISSConfig::new(
+                &c.name,
+                &c.device,
+                &c.callsign,
+                c.ssid,
+            );
+            config.dst_call = c.destination.clone();
+            config.dst_ssid = c.destination_ssid;
+            config.mode = c.mode;
+            config.wait_for_clear_channel = c.wait_for_clear_channel;
+            config.clear_channel_timeout = c.clear_channel_timeout;
+            config.tx_confirm_timeout = c.tx_confirm_timeout;
+            rns_interface::benshi_kiss::link::spawn_benshi_kiss_interface(config, id, transport_tx)
+                .await
+                .map(|spawned| vec![spawned.interface.into()])
+                .map_err(|e| format!("BenshiKISS: {e}"))
         }
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BlePeer(c) => {

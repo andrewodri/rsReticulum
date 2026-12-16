@@ -44,6 +44,8 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// List radios the way an app's picker would (BenshiKISSInterface discovery)
+    Radios,
     /// Connect, dump services and characteristics, and query device info
     Inspect {
         /// Device name (substring, case-insensitive), identifier or address
@@ -92,11 +94,6 @@ enum Path {
     Command,
 }
 
-/// Product names of Benshi-family radios (substring match, upper case).
-const RADIO_NAMES: &[&str] = &[
-    "RT-660", "VR-N76", "VR-N75", "VR-N7500", "UV-PRO", "UV-50PRO", "GA-5WB",
-];
-
 fn uuid(s: &str) -> Uuid {
     Uuid::parse_str(s).expect("constant UUID")
 }
@@ -137,6 +134,28 @@ async fn run(args: Args) -> Result<(), String> {
     let scan = Duration::from_secs(args.scan_secs);
     match args.command {
         Cmd::Scan { all } => scan_cmd(&adapter, scan, all).await,
+        Cmd::Radios => {
+            let radios = rns_interface::benshi_kiss::link::scan_benshi_radios(scan).await?;
+            if radios.is_empty() {
+                println!("no radios found");
+            }
+            for r in radios {
+                println!(
+                    "{}  {:<12} rssi {:>4}  kiss {}  command {}  {}",
+                    r.id,
+                    r.name.unwrap_or_default(),
+                    r.rssi.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                    r.kiss_service,
+                    r.command_service,
+                    if r.connected_to_os {
+                        "connected to this computer"
+                    } else {
+                        "advertising"
+                    }
+                );
+            }
+            Ok(())
+        }
         Cmd::Inspect { device } => {
             let p = connect(&adapter, &device, scan).await?;
             let r = inspect(&p).await;
@@ -210,7 +229,9 @@ async fn scan_cmd(adapter: &Adapter, dur: Duration, all: bool) -> Result<(), Str
         let name = props.local_name.clone().unwrap_or_default();
         // CoreBluetooth often hides the radio's 128-bit service until connect,
         // so a known product name is the other way to spot one.
-        let by_name = RADIO_NAMES.iter().any(|k| name.to_uppercase().contains(k));
+        let by_name = benshi::RADIO_NAMES
+            .iter()
+            .any(|k| name.to_uppercase().contains(k));
         if !all && !has_kiss && !has_cmd && name.is_empty() {
             continue;
         }

@@ -29,6 +29,13 @@ pub const COMMAND_WRITE_CHAR_UUID: &str = "00001101-d102-11e1-9b23-00025b00a5a5"
 /// Command reply and event characteristic (indicate).
 pub const COMMAND_INDICATE_CHAR_UUID: &str = "00001102-d102-11e1-9b23-00025b00a5a5";
 
+/// Product names of Benshi-family radios, upper case, matched as substrings.
+/// CoreBluetooth often hides the vendor service until connect, so a name is
+/// sometimes the only sign of a radio in a scan.
+pub const RADIO_NAMES: &[&str] = &[
+    "RT-660", "VR-N76", "VR-N75", "VR-N7500", "UV-PRO", "UV-50PRO", "GA-5WB",
+];
+
 /// Largest TNC payload benlink sends in one `HT_SEND_DATA` fragment.
 pub const MAX_TNC_FRAGMENT: usize = 50;
 

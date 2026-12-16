@@ -274,9 +274,38 @@ This stack is experimental. Include the source revision or binary version, platf
 | RNode over TCP | Config-backed `RNodeInterface` with a `tcp://` port, with the `serial` or `rnode-tcp` feature. |
 | BLE RNode | Config-backed with the `ble` feature. |
 | Bluetooth Peer | Runtime API used by Ratspeak, with the `ble` feature. |
+| Benshi radio TNC | Experimental config-backed `BenshiKISSInterface` with the `ble` feature: AX.25 over the BLE KISS TNC of Benshi radios (Radtel RT-660, VGC VR-N76, BTech UV-PRO). See below. |
 | Android USB-OTG | Runtime API for Android app embeddings. |
 | Weave | Not supported yet. |
 | Bluetooth Classic RFCOMM | Not implemented. |
+
+### Benshi radios over Bluetooth LE
+
+`BenshiKISSInterface` is not part of Python Reticulum. It carries packets as AX.25 UI frames, the same
+framing as `AX25KISSInterface`, so a Python node with `AX25KISSInterface` and a TNC on the same frequency
+can talk to it. Pair the radio with the computer once (accept the pairing prompt on first connect), and
+disconnect the radio's phone app before starting.
+
+```ini
+[[Benshi Radio]]
+  type = BenshiKISSInterface
+  enabled = yes
+  # A saved BLE identifier, or the radio's name.
+  device = RT-660
+  callsign = VA3XYZ-7
+  # Optional, with their defaults:
+  # destination = APZRNS
+  # wait_for_clear_channel = yes
+  # clear_channel_timeout = 30
+  # tx_confirm_timeout = 10
+```
+
+Received frames are accepted only when addressed to `destination` with no digipeater path, so APRS
+traffic on a shared channel is ignored. When the radio offers its Benshi command service, the interface
+holds frames while the channel is busy, and logs a warning when the radio accepts a frame but does not
+transmit it within `tx_confirm_timeout`; after three in a row it reconnects. Lost links are retried with
+a backoff from 2 to 60 seconds. `rnbenshi-rs radios` (built with `--features ble`) lists nearby radios and
+their identifiers.
 
 ## Established Link Routing
 
