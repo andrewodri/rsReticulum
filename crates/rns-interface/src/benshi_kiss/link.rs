@@ -522,6 +522,12 @@ impl Worker {
                         if st.in_tx {
                             unconfirmed = 0;
                         }
+                        tracing::debug!(
+                            "BenshiKISSInterface[{}]: radio {}{}",
+                            self.config.name,
+                            if st.in_tx { "transmitting" } else { "idle" },
+                            if st.in_rx { ", receiving" } else { "" }
+                        );
                         gate.on_status(st);
                     }
                 }
@@ -590,6 +596,12 @@ impl Worker {
                     return End::Fault(BenshiFault::WriteFailed(e));
                 }
             }
+            tracing::debug!(
+                "BenshiKISSInterface[{}]: wrote {} byte packet ({} byte KISS frame)",
+                self.config.name,
+                data.len(),
+                framed.len()
+            );
             // Counted without AX.25 header or framing, as AX25KISSInterface does.
             self.txb.fetch_add(data.len() as u64, Ordering::Relaxed);
             gate.on_written(epoch.elapsed());
@@ -610,6 +622,11 @@ impl Worker {
                 continue;
             }
             self.rxb.fetch_add(frame.len() as u64, Ordering::Relaxed);
+            tracing::debug!(
+                "BenshiKISSInterface[{}]: received {} byte packet",
+                self.config.name,
+                payload.len()
+            );
             let msg = TransportMessage::Inbound(InboundPacket {
                 raw: Bytes::copy_from_slice(payload),
                 interface_id: self.id,
