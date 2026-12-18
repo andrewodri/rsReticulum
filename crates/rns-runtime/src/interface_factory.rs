@@ -68,6 +68,8 @@ pub struct BenshiKISSInterfaceConfig {
     pub destination: String,
     pub destination_ssid: u8,
     pub mode: InterfaceMode,
+    /// Largest AX.25 frame handed to the radio; larger packets are segmented.
+    pub max_frame_size: usize,
     pub wait_for_clear_channel: bool,
     pub clear_channel_timeout: std::time::Duration,
     pub tx_confirm_timeout: std::time::Duration,
@@ -1711,6 +1713,21 @@ fn synthesize_benshi_kiss(
                     .ok_or_else(|| invalid(field, "expected seconds from 0 to 3600".into())),
             }
         };
+    let max_frame_size = match section.get("max_frame_size") {
+        None => rns_interface::benshi_kiss::DEFAULT_MAX_FRAME,
+        Some(_) => section
+            .get_int("max_frame_size")
+            .filter(|v| (rns_interface::benshi_kiss::MIN_MAX_FRAME as i64..=1024).contains(v))
+            .ok_or_else(|| {
+                invalid(
+                    "max_frame_size",
+                    format!(
+                        "expected bytes from {} to 1024",
+                        rns_interface::benshi_kiss::MIN_MAX_FRAME
+                    ),
+                )
+            })? as usize,
+    };
     Ok(InterfaceConfig::BenshiKISS(BenshiKISSInterfaceConfig {
         name: name.to_string(),
         device,
@@ -1719,6 +1736,7 @@ fn synthesize_benshi_kiss(
         destination,
         destination_ssid,
         mode,
+        max_frame_size,
         wait_for_clear_channel: parse_bool_strict(name, "wait_for_clear_channel", section, true)?,
         clear_channel_timeout: seconds("clear_channel_timeout", 30.0)?,
         tx_confirm_timeout: seconds("tx_confirm_timeout", 10.0)?,
@@ -2421,8 +2439,10 @@ mod tests {
         assert!(c.wait_for_clear_channel);
         assert_eq!(c.tx_confirm_timeout.as_secs(), 10);
         assert_eq!(c.clear_channel_timeout.as_secs(), 30);
+        assert_eq!(c.max_frame_size, 300);
 
         section.set("ssid", "3");
+        section.set("max_frame_size", "256");
         section.set("destination", "APRNS-1");
         section.set("wait_for_clear_channel", "no");
         section.set("tx_confirm_timeout", "4.5");
@@ -2434,11 +2454,14 @@ mod tests {
         assert_eq!((c.destination.as_str(), c.destination_ssid), ("APRNS", 1));
         assert!(!c.wait_for_clear_channel);
         assert_eq!(c.tx_confirm_timeout.as_millis(), 4500);
+        assert_eq!(c.max_frame_size, 256);
 
         for (key, value) in [
             ("ssid", "16"),
             ("callsign", "AB"),
             ("tx_confirm_timeout", "-1"),
+            ("max_frame_size", "32"),
+            ("max_frame_size", "2000"),
         ] {
             let mut bad = section.clone();
             bad.set(key, value);

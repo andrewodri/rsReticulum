@@ -12,9 +12,12 @@
 //! The parts here are plain state machines with no Bluetooth in them; the BLE
 //! link that drives them is in [`link`] (feature `ble`).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::ax25kiss::{AX25_CTRL_UI, AX25_PID_NOLAYER3, DEFAULT_DST_CALL};
+use crate::ax25kiss::{
+    AX25_CTRL_UI, AX25_HEADER_SIZE, AX25_PID_NOLAYER3, DEFAULT_DST_CALL, build_ax25_header,
+};
 use crate::benshi::HtStatus;
 use crate::traits::InterfaceMode;
 
@@ -25,6 +28,17 @@ pub mod link;
 pub const HW_MTU: u16 = crate::ax25kiss::HW_MTU;
 /// The radio's TNC is 1200 baud AFSK.
 pub const BITRATE: u64 = 1200;
+/// Largest AX.25 frame (header included) the RT-660 transmits: it keyed up
+/// for 300-byte frames and silently dropped 330-byte ones (firmware 147).
+pub const DEFAULT_MAX_FRAME: usize = 300;
+/// Smallest `max_frame_size` that leaves room for a segment header and data.
+pub const MIN_MAX_FRAME: usize = 64;
+/// AX.25 v2.2 segmentation-fragment PID.
+pub const AX25_PID_SEGMENT: u8 = 0x08;
+/// Largest packet the reassembler will build.
+const MAX_REASSEMBLED: usize = 2048;
+/// A partly received packet is dropped after this long.
+pub const REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct BenshiKISSConfig {
@@ -41,6 +55,11 @@ pub struct BenshiKISSConfig {
     pub dst_call: String,
     pub dst_ssid: u8,
     pub mode: InterfaceMode,
+    /// Largest AX.25 frame to hand the radio. Bigger packets are split into
+    /// AX.25 v2.2 segments (PID 0x08) and rebuilt by the receiving
+    /// `BenshiKISSInterface`; packets that fit go out as plain UI frames
+    /// that `AX25KISSInterface` also understands.
+    pub max_frame: usize,
     /// Hold a frame while the radio reports the channel busy.
     pub wait_for_clear_channel: bool,
     /// Longest wait for a clear channel before sending anyway.
@@ -66,6 +85,7 @@ impl BenshiKISSConfig {
             dst_call: String::from_utf8_lossy(DEFAULT_DST_CALL).into_owned(),
             dst_ssid: 0,
             mode: InterfaceMode::Full,
+            max_frame: DEFAULT_MAX_FRAME,
             wait_for_clear_channel: true,
             clear_channel_timeout: Duration::from_secs(30),
             tx_confirm_timeout: Duration::from_secs(10),
@@ -81,6 +101,9 @@ impl BenshiKISSConfig {
         }
         crate::ax25kiss::parse_callsign_ssid(&format!("{}-{}", self.callsign, self.ssid))?;
         crate::ax25kiss::parse_callsign_ssid(&format!("{}-{}", self.dst_call, self.dst_ssid))?;
+        if self.max_frame < MIN_MAX_FRAME {
+            return Err(format!("max_frame_size must be at least {MIN_MAX_FRAME}"));
+        }
         if self.reconnect_min.is_zero() || self.reconnect_max < self.reconnect_min {
             return Err("reconnect delays must be positive and min <= max".into());
         }
@@ -182,26 +205,176 @@ pub fn next_backoff(current: Option<Duration>, min: Duration, max: Duration) -> 
     }
 }
 
-/// Parse an AX.25 UI frame (no KISS framing) and return its information
-/// field if it is addressed to `dst` (`call`, `ssid`), has no digipeater
-/// path, and carries no layer 3 protocol. Anything else on the channel,
-/// such as APRS, is not for this interface.
-pub fn accept_frame<'a>(frame: &'a [u8], dst: (&str, u8)) -> Option<&'a [u8]> {
+/// AX.25 frames (no KISS framing) carrying one packet: a single UI frame
+/// with PID 0xF0 when it fits in `max_frame`, otherwise AX.25 v2.2
+/// segments. Each segment's info field starts with a byte holding the
+/// number of segments still to come, with bit 7 set on the first; the first
+/// segment then carries the original PID (0xF0).
+pub fn build_frames(
+    packet: &[u8],
+    dst: (&str, u8),
+    src: (&str, u8),
+    max_frame: usize,
+) -> Vec<Vec<u8>> {
+    let mut header = build_ax25_header(dst.0.as_bytes(), dst.1, src.0.as_bytes(), src.1);
+    if AX25_HEADER_SIZE + packet.len() <= max_frame {
+        let mut f = header.to_vec();
+        f.extend_from_slice(packet);
+        return vec![f];
+    }
+    header[AX25_HEADER_SIZE - 1] = AX25_PID_SEGMENT;
+    let first_cap = max_frame - AX25_HEADER_SIZE - 2;
+    let rest_cap = max_frame - AX25_HEADER_SIZE - 1;
+    let rest_len = packet.len() - first_cap;
+    let count = 1 + rest_len.div_ceil(rest_cap);
+    let mut frames = Vec::with_capacity(count);
+    let mut offset = 0;
+    for i in 0..count {
+        let remaining = (count - 1 - i) as u8;
+        let mut f = header.to_vec();
+        if i == 0 {
+            f.push(0x80 | remaining);
+            f.push(AX25_PID_NOLAYER3);
+            f.extend_from_slice(&packet[..first_cap]);
+            offset = first_cap;
+        } else {
+            let end = (offset + rest_cap).min(packet.len());
+            f.push(remaining);
+            f.extend_from_slice(&packet[offset..end]);
+            offset = end;
+        }
+        frames.push(f);
+    }
+    frames
+}
+
+/// A received frame that is addressed to this interface.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Received<'a> {
+    /// A whole packet in a plain UI frame.
+    Packet(&'a [u8]),
+    /// One segment of a larger packet from `source` (its 7-byte address).
+    Segment {
+        source: [u8; 7],
+        first: bool,
+        remaining: u8,
+        data: &'a [u8],
+    },
+}
+
+/// Classify an AX.25 frame (no KISS framing). Frames not addressed to `dst`
+/// (`call`, `ssid`), with a digipeater path, not UI, or with any PID other
+/// than no-layer-3 or segmentation are not for this interface; anything else
+/// on the channel, such as APRS, is ignored.
+pub fn classify_frame<'a>(frame: &'a [u8], dst: (&str, u8)) -> Option<Received<'a>> {
     const ADDR: usize = 7;
-    if frame.len() <= 2 * ADDR + 2 {
+    if frame.len() <= AX25_HEADER_SIZE {
         return None;
     }
     // The source address must end the address field: no digipeaters.
-    if frame[2 * ADDR - 1] & 0x01 == 0 {
-        return None;
-    }
-    if frame[2 * ADDR] != AX25_CTRL_UI || frame[2 * ADDR + 1] != AX25_PID_NOLAYER3 {
+    if frame[2 * ADDR - 1] & 0x01 == 0 || frame[2 * ADDR] != AX25_CTRL_UI {
         return None;
     }
     let call = dst.0.as_bytes();
     let call_ok = (0..6).all(|i| frame[i] >> 1 == call.get(i).copied().unwrap_or(b' '));
-    let ssid_ok = (frame[6] >> 1) & 0x0F == dst.1;
-    (call_ok && ssid_ok).then(|| &frame[2 * ADDR + 2..])
+    if !call_ok || (frame[6] >> 1) & 0x0F != dst.1 {
+        return None;
+    }
+    let info = &frame[AX25_HEADER_SIZE..];
+    match frame[2 * ADDR + 1] {
+        AX25_PID_NOLAYER3 => Some(Received::Packet(info)),
+        AX25_PID_SEGMENT => {
+            let (&seg, rest) = info.split_first()?;
+            let first = seg & 0x80 != 0;
+            let data = if first {
+                let (&pid, data) = rest.split_first()?;
+                if pid != AX25_PID_NOLAYER3 {
+                    return None;
+                }
+                data
+            } else {
+                rest
+            };
+            let mut source = [0u8; 7];
+            source.copy_from_slice(&frame[ADDR..2 * ADDR]);
+            source[6] &= 0x1E; // keep only the SSID bits
+            Some(Received::Segment {
+                source,
+                first,
+                remaining: seg & 0x7F,
+                data,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The information field of a plain UI frame addressed to `dst`.
+pub fn accept_frame<'a>(frame: &'a [u8], dst: (&str, u8)) -> Option<&'a [u8]> {
+    match classify_frame(frame, dst)? {
+        Received::Packet(p) => Some(p),
+        Received::Segment { .. } => None,
+    }
+}
+
+/// Rebuilds segmented packets, one in progress per sender. A segment out of
+/// order, or a partial packet older than [`REASSEMBLY_TIMEOUT`], drops that
+/// packet; Reticulum retransmits what matters.
+#[derive(Debug, Default)]
+pub struct Reassembler {
+    partial: HashMap<[u8; 7], Partial>,
+}
+
+#[derive(Debug)]
+struct Partial {
+    buf: Vec<u8>,
+    expect_remaining: u8,
+    started: Duration,
+}
+
+impl Reassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed one segment received at `now`; returns the packet it completes.
+    pub fn push(
+        &mut self,
+        source: [u8; 7],
+        first: bool,
+        remaining: u8,
+        data: &[u8],
+        now: Duration,
+    ) -> Option<Vec<u8>> {
+        self.partial
+            .retain(|_, p| now.saturating_sub(p.started) < REASSEMBLY_TIMEOUT);
+        if first {
+            if remaining == 0 {
+                self.partial.remove(&source);
+                return Some(data.to_vec());
+            }
+            self.partial.insert(
+                source,
+                Partial {
+                    buf: data.to_vec(),
+                    expect_remaining: remaining - 1,
+                    started: now,
+                },
+            );
+            return None;
+        }
+        let p = self.partial.get_mut(&source)?;
+        if remaining != p.expect_remaining || p.buf.len() + data.len() > MAX_REASSEMBLED {
+            self.partial.remove(&source);
+            return None;
+        }
+        p.buf.extend_from_slice(data);
+        if remaining == 0 {
+            return self.partial.remove(&source).map(|p| p.buf);
+        }
+        p.expect_remaining -= 1;
+        None
+    }
 }
 
 /// Decides when a frame may go out and whether the last one went out.
@@ -338,6 +511,9 @@ mod tests {
         let mut bad = cfg();
         bad.callsign = "AB".into();
         assert!(bad.validate().is_err());
+        let mut bad = cfg();
+        bad.max_frame = MIN_MAX_FRAME - 1;
+        assert!(bad.validate().is_err());
     }
 
     #[test]
@@ -391,6 +567,101 @@ mod tests {
         let mut i_frame = ours.clone();
         i_frame[14] = 0x00;
         assert_eq!(accept_frame(&i_frame, ("APZRNS", 0)), None);
+    }
+
+    #[test]
+    fn small_packets_are_plain_ui_frames() {
+        let frames = build_frames(&[7; 284], ("APZRNS", 0), ("VA3XYZ", 1), 300);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 300);
+        assert_eq!(
+            accept_frame(&frames[0], ("APZRNS", 0)),
+            Some(&[7u8; 284][..])
+        );
+    }
+
+    #[test]
+    fn large_packets_segment_within_the_limit_and_reassemble() {
+        let packet: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        let frames = build_frames(&packet, ("APZRNS", 0), ("VA3XYZ", 1), 300);
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| f.len() <= 300));
+        assert_eq!(frames[0][15], AX25_PID_SEGMENT);
+        assert_eq!(frames[0][16], 0x81);
+        assert_eq!(frames[1][16], 0x00);
+        let mut r = Reassembler::new();
+        let mut out = None;
+        for (i, f) in frames.iter().enumerate() {
+            let Some(Received::Segment {
+                source,
+                first,
+                remaining,
+                data,
+            }) = classify_frame(f, ("APZRNS", 0))
+            else {
+                panic!("not a segment");
+            };
+            assert_eq!(accept_frame(f, ("APZRNS", 0)), None);
+            out = r.push(
+                source,
+                first,
+                remaining,
+                data,
+                Duration::from_secs(i as u64),
+            );
+        }
+        assert_eq!(out, Some(packet));
+
+        // Small limits make many segments, still in order and in bounds.
+        let frames = build_frames(&[1; 1000], ("APZRNS", 0), ("VA3XYZ", 1), 64);
+        assert!(frames.iter().all(|f| f.len() <= 64));
+        let mut r = Reassembler::new();
+        let mut out = None;
+        for f in &frames {
+            if let Some(Received::Segment {
+                source,
+                first,
+                remaining,
+                data,
+            }) = classify_frame(f, ("APZRNS", 0))
+            {
+                out = r.push(source, first, remaining, data, Duration::ZERO);
+            }
+        }
+        assert_eq!(out, Some(vec![1; 1000]));
+    }
+
+    #[test]
+    fn reassembly_drops_gaps_timeouts_and_keeps_senders_apart() {
+        let a = build_frames(&[1; 700], ("APZRNS", 0), ("VA3AAA", 0), 300);
+        let b = build_frames(&[2; 500], ("APZRNS", 0), ("VA3BBB", 0), 300);
+        assert_eq!(a.len(), 3);
+        let seg = |f: &Vec<u8>| match classify_frame(f, ("APZRNS", 0)) {
+            Some(Received::Segment {
+                source,
+                first,
+                remaining,
+                data,
+            }) => (source, first, remaining, data.to_vec()),
+            other => panic!("{other:?}"),
+        };
+        let mut r = Reassembler::new();
+        let t = Duration::ZERO;
+        // Interleaved senders.
+        let (s, f, n, d) = seg(&a[0]);
+        assert_eq!(r.push(s, f, n, &d, t), None);
+        let (s, f, n, d) = seg(&b[0]);
+        assert_eq!(r.push(s, f, n, &d, t), None);
+        let (s, f, n, d) = seg(&b[1]);
+        assert_eq!(r.push(s, f, n, &d, t), Some(vec![2; 500]));
+        // A gap drops A's packet.
+        let (s, f, n, d) = seg(&a[2]);
+        assert_eq!(r.push(s, f, n, &d, t), None);
+        // A timeout drops a partial packet.
+        let (s, f, n, d) = seg(&a[0]);
+        assert_eq!(r.push(s, f, n, &d, t), None);
+        let (s, f, n, d) = seg(&a[1]);
+        assert_eq!(r.push(s, f, n, &d, REASSEMBLY_TIMEOUT), None);
     }
 
     #[test]

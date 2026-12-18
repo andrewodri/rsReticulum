@@ -21,12 +21,13 @@ use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 use super::{
-    BITRATE, BenshiFault, BenshiKISSConfig, BenshiLinkState, HW_MTU, TxDecision, TxGate,
-    accept_frame, device_matches, next_backoff,
+    BITRATE, BenshiFault, BenshiKISSConfig, BenshiLinkState, HW_MTU, Reassembler, Received,
+    TxDecision, TxGate, build_frames, classify_frame, device_matches, next_backoff,
 };
-use crate::ax25kiss::{AX25_HEADER_SIZE, frame_ax25_kiss};
+use crate::ax25kiss::AX25_HEADER_SIZE;
 use crate::background_announce::BackgroundAnnounceReceiver;
 use crate::benshi::{self, Message};
+use crate::kiss;
 use crate::kiss::{KissByteDeframer, KissEvent};
 use crate::traits::{InterfaceDirection, InterfaceError, InterfaceHandle, InterfaceId};
 
@@ -500,11 +501,12 @@ impl Worker {
         let mut deframer = KissByteDeframer::new(usize::from(HW_MTU) + AX25_HEADER_SIZE);
         let epoch = Instant::now();
         let mut pending: Option<Pending> = None;
+        // AX.25 frames of the pending packet still to send.
+        let mut frames: std::collections::VecDeque<Vec<u8>> = Default::default();
+        let mut reassembler = Reassembler::new();
         let mut unconfirmed = 0u32;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut last_link_check = Instant::now();
-        let src_call = self.config.callsign.as_bytes().to_vec();
-        let dst_call = self.config.dst_call.as_bytes().to_vec();
         self.online.store(true, Ordering::SeqCst);
         self.set_state(BenshiLinkState::Online { status: has_status });
 
@@ -513,7 +515,9 @@ impl Worker {
                 n = stream.next() => {
                     let Some(n) = n else { return End::Fault(BenshiFault::Disconnected) };
                     if n.uuid == s.kiss_rx {
-                        if let Some(end) = self.on_kiss_bytes(&mut deframer, &n.value).await {
+                        if let Some(end) = self
+                            .on_kiss_bytes(&mut deframer, &mut reassembler, epoch.elapsed(), &n.value)
+                            .await {
                             return end;
                         }
                     } else if Some(n.uuid) == s.cmd_indicate
@@ -566,7 +570,27 @@ impl Worker {
                     .try_start(rns_transport::now_f64())
                     .map(Pending::Background);
             }
-            let Some(frame) = &pending else { continue };
+            let Some(packet) = &pending else { continue };
+            if frames.is_empty() {
+                frames = build_frames(
+                    packet.raw(),
+                    (&self.config.dst_call, self.config.dst_ssid),
+                    (&self.config.callsign, self.config.ssid),
+                    self.config.max_frame,
+                )
+                .into();
+                if frames.len() > 1 {
+                    tracing::debug!(
+                        "BenshiKISSInterface[{}]: splitting {} byte packet into {} frames",
+                        self.config.name,
+                        packet.raw().len(),
+                        frames.len()
+                    );
+                }
+                // Counted without AX.25 header or framing, as AX25KISSInterface does.
+                self.txb
+                    .fetch_add(packet.raw().len() as u64, Ordering::Relaxed);
+            }
             match gate.poll(epoch.elapsed()) {
                 TxDecision::Wait => continue,
                 TxDecision::SendAfterBusyTimeout => tracing::info!(
@@ -576,14 +600,10 @@ impl Worker {
                 ),
                 TxDecision::Send => {}
             }
-            let data = frame.raw().clone();
-            let framed = frame_ax25_kiss(
-                &data,
-                &dst_call,
-                self.config.dst_ssid,
-                &src_call,
-                self.config.ssid,
-            );
+            let Some(frame) = frames.pop_front() else {
+                continue;
+            };
+            let framed = kiss::frame(&frame);
             for chunk in framed.chunks(s.write_chunk) {
                 if let Err(e) = bounded(
                     "KISS write",
@@ -597,38 +617,57 @@ impl Worker {
                 }
             }
             tracing::debug!(
-                "BenshiKISSInterface[{}]: wrote {} byte packet ({} byte KISS frame)",
+                "BenshiKISSInterface[{}]: wrote {} byte AX.25 frame ({} left of this packet)",
                 self.config.name,
-                data.len(),
-                framed.len()
+                frame.len(),
+                frames.len()
             );
-            // Counted without AX.25 header or framing, as AX25KISSInterface does.
-            self.txb.fetch_add(data.len() as u64, Ordering::Relaxed);
             gate.on_written(epoch.elapsed());
-            pending = None;
+            if frames.is_empty() {
+                pending = None;
+            }
         }
     }
 
-    async fn on_kiss_bytes(&self, deframer: &mut KissByteDeframer, bytes: &[u8]) -> Option<End> {
+    async fn on_kiss_bytes(
+        &self,
+        deframer: &mut KissByteDeframer,
+        reassembler: &mut Reassembler,
+        now: Duration,
+        bytes: &[u8],
+    ) -> Option<End> {
         for event in deframer.feed(bytes) {
             let KissEvent::Data(frame) = event else {
                 continue;
             };
-            let Some(payload) = accept_frame(&frame, (&self.config.dst_call, self.config.dst_ssid))
+            let Some(received) =
+                classify_frame(&frame, (&self.config.dst_call, self.config.dst_ssid))
             else {
                 continue;
+            };
+            self.rxb.fetch_add(frame.len() as u64, Ordering::Relaxed);
+            let payload = match received {
+                Received::Packet(p) => p.to_vec(),
+                Received::Segment {
+                    source,
+                    first,
+                    remaining,
+                    data,
+                } => match reassembler.push(source, first, remaining, data, now) {
+                    Some(p) => p,
+                    None => continue,
+                },
             };
             if payload.is_empty() {
                 continue;
             }
-            self.rxb.fetch_add(frame.len() as u64, Ordering::Relaxed);
             tracing::debug!(
                 "BenshiKISSInterface[{}]: received {} byte packet",
                 self.config.name,
                 payload.len()
             );
             let msg = TransportMessage::Inbound(InboundPacket {
-                raw: Bytes::copy_from_slice(payload),
+                raw: Bytes::from(payload),
                 interface_id: self.id,
                 rssi: None,
                 snr: None,
