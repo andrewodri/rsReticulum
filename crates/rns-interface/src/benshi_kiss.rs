@@ -33,6 +33,12 @@ pub const BITRATE: u64 = 1200;
 /// accepts. The RT-660 (firmware 147) transmits up to at least 300 bytes and
 /// silently drops 330-byte frames, so this also stays under its limit.
 pub const DEFAULT_MAX_FRAME: usize = 272;
+/// Largest `max_frame_size` allowed. A longer frame is silently dropped by
+/// the RT-660, and afterwards it transmits nothing until power-cycled.
+pub const MAX_MAX_FRAME: usize = 300;
+/// Default quiet time between frames, so the receiving radio's modem
+/// recovers before the next one (Benshi TNCs lose frames sent back to back).
+pub const DEFAULT_FRAME_GAP: Duration = Duration::from_secs(1);
 /// Smallest `max_frame_size` that leaves room for a segment header and data.
 pub const MIN_MAX_FRAME: usize = 64;
 /// AX.25 v2.2 segmentation-fragment PID.
@@ -62,6 +68,8 @@ pub struct BenshiKISSConfig {
     /// `BenshiKISSInterface`; packets that fit go out as plain UI frames
     /// that `AX25KISSInterface` also understands.
     pub max_frame: usize,
+    /// Quiet time after one frame ends before the next is written.
+    pub frame_gap: Duration,
     /// Hold a frame while the radio reports the channel busy.
     pub wait_for_clear_channel: bool,
     /// Longest wait for a clear channel before sending anyway.
@@ -88,6 +96,7 @@ impl BenshiKISSConfig {
             dst_ssid: 0,
             mode: InterfaceMode::Full,
             max_frame: DEFAULT_MAX_FRAME,
+            frame_gap: DEFAULT_FRAME_GAP,
             wait_for_clear_channel: true,
             clear_channel_timeout: Duration::from_secs(30),
             tx_confirm_timeout: Duration::from_secs(10),
@@ -103,8 +112,10 @@ impl BenshiKISSConfig {
         }
         crate::ax25kiss::parse_callsign_ssid(&format!("{}-{}", self.callsign, self.ssid))?;
         crate::ax25kiss::parse_callsign_ssid(&format!("{}-{}", self.dst_call, self.dst_ssid))?;
-        if self.max_frame < MIN_MAX_FRAME {
-            return Err(format!("max_frame_size must be at least {MIN_MAX_FRAME}"));
+        if !(MIN_MAX_FRAME..=MAX_MAX_FRAME).contains(&self.max_frame) {
+            return Err(format!(
+                "max_frame_size must be from {MIN_MAX_FRAME} to {MAX_MAX_FRAME}"
+            ));
         }
         if self.reconnect_min.is_zero() || self.reconnect_max < self.reconnect_min {
             return Err("reconnect delays must be positive and min <= max".into());
@@ -391,7 +402,12 @@ pub struct TxGate {
     wait_for_clear: bool,
     clear_timeout: Duration,
     confirm_timeout: Duration,
+    frame_gap: Duration,
     status: Option<HtStatus>,
+    /// No frame before this time.
+    hold_until: Duration,
+    /// Our frame finished transmitting; the gap starts at the next poll.
+    tx_ended: bool,
     /// When a frame was written and we are waiting for TX to start.
     awaiting_start: Option<Duration>,
     /// Whether the radio is transmitting our frame.
@@ -417,7 +433,10 @@ impl TxGate {
             wait_for_clear: config.wait_for_clear_channel,
             clear_timeout: config.clear_channel_timeout,
             confirm_timeout: config.tx_confirm_timeout,
+            frame_gap: config.frame_gap,
             status: None,
+            hold_until: Duration::ZERO,
+            tx_ended: false,
             awaiting_start: None,
             transmitting: false,
             busy_since: None,
@@ -429,14 +448,21 @@ impl TxGate {
         if st.in_tx && self.awaiting_start.is_some() {
             self.awaiting_start = None;
             self.transmitting = true;
-        } else if !st.in_tx {
+        } else if !st.in_tx && self.transmitting {
             self.transmitting = false;
+            self.tx_ended = true;
         }
         self.status = Some(st);
     }
 
     /// May a frame be written now (`now` is time since any fixed start)?
     pub fn poll(&mut self, now: Duration) -> TxDecision {
+        if std::mem::take(&mut self.tx_ended) {
+            self.hold_until = now + self.frame_gap;
+        }
+        if now < self.hold_until {
+            return TxDecision::Wait;
+        }
         if !self.has_status {
             return TxDecision::Send;
         }
@@ -457,10 +483,15 @@ impl TxGate {
         }
     }
 
-    /// A frame was written to the radio at `now`.
-    pub fn on_written(&mut self, now: Duration) {
+    /// A frame of `len` bytes was written to the radio at `now`. Without
+    /// status reports the next frame waits for its estimated airtime (plus
+    /// a second of TX delay) and the gap.
+    pub fn on_written(&mut self, now: Duration, len: usize) {
         if self.has_status {
             self.awaiting_start = Some(now);
+        } else {
+            let airtime = Duration::from_secs_f64((len * 8) as f64 / BITRATE as f64);
+            self.hold_until = now + airtime + Duration::from_secs(1) + self.frame_gap;
         }
     }
 
@@ -515,6 +546,8 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = cfg();
         bad.max_frame = MIN_MAX_FRAME - 1;
+        assert!(bad.validate().is_err());
+        bad.max_frame = MAX_MAX_FRAME + 1;
         assert!(bad.validate().is_err());
     }
 
@@ -674,8 +707,11 @@ mod tests {
     #[test]
     fn gate_without_status_always_sends() {
         let mut g = TxGate::new(&cfg(), false);
-        g.on_written(Duration::ZERO);
         assert_eq!(g.poll(Duration::ZERO), TxDecision::Send);
+        // 150 bytes is 1 s of airtime, plus 1 s TX delay and the 1 s gap.
+        g.on_written(Duration::ZERO, 150);
+        assert_eq!(g.poll(2 * S), TxDecision::Wait);
+        assert_eq!(g.poll(3 * S), TxDecision::Send);
         assert!(!g.tx_overdue(100 * S));
     }
 
@@ -684,12 +720,15 @@ mod tests {
         let mut g = TxGate::new(&cfg(), true);
         g.on_status(st(false, false));
         assert_eq!(g.poll(Duration::ZERO), TxDecision::Send);
-        g.on_written(Duration::ZERO);
+        g.on_written(Duration::ZERO, 100);
         assert_eq!(g.poll(Duration::ZERO), TxDecision::Wait);
         g.on_status(st(true, false));
         assert_eq!(g.poll(S), TxDecision::Wait);
         g.on_status(st(false, false));
-        assert_eq!(g.poll(2 * S), TxDecision::Send);
+        // The gap after TX ends.
+        assert_eq!(g.poll(2 * S), TxDecision::Wait);
+        assert_eq!(g.poll(3 * S - Duration::from_millis(1)), TxDecision::Wait);
+        assert_eq!(g.poll(3 * S), TxDecision::Send);
         assert!(!g.tx_overdue(60 * S));
     }
 
@@ -697,7 +736,7 @@ mod tests {
     fn gate_reports_a_frame_the_radio_never_sends() {
         let mut g = TxGate::new(&cfg(), true);
         g.on_status(st(false, false));
-        g.on_written(Duration::ZERO);
+        g.on_written(Duration::ZERO, 100);
         assert!(!g.tx_overdue(9 * S));
         assert!(g.tx_overdue(10 * S));
         assert!(!g.tx_overdue(11 * S));

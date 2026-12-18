@@ -11396,6 +11396,7 @@ async fn spawn_configured_interface_driver(
             config.clear_channel_timeout = c.clear_channel_timeout;
             config.tx_confirm_timeout = c.tx_confirm_timeout;
             config.max_frame = c.max_frame_size;
+            config.frame_gap = c.frame_gap;
             rns_interface::benshi_kiss::link::spawn_benshi_kiss_interface(config, id, transport_tx)
                 .await
                 .map(|spawned| vec![spawned.interface.into()])

@@ -299,13 +299,16 @@ disconnect the radio's phone app before starting.
   # clear_channel_timeout = 30
   # tx_confirm_timeout = 10
   # max_frame_size = 272
+  # frame_gap = 1
 ```
 
 The RT-660 silently drops AX.25 frames longer than about 300 bytes, which is less than a full Reticulum
 packet (up to 500 bytes plus the 16-byte AX.25 header). The default `max_frame_size` of 272 bytes is the
 16-byte header plus the 256-byte information field that AX.25 sets as the default every station accepts.
 Packets that fit go out as single UI frames; larger ones are split into AX.25 v2.2 segments (PID 0x08) that the receiving
-`BenshiKISSInterface` puts back together. Python's `AX25KISSInterface` does not reassemble segments, so
+`BenshiKISSInterface` puts back together. `max_frame_size` can't be set above 300: after the RT-660 drops
+an oversized frame it transmits nothing more until it is power-cycled. Frames are sent one at a time,
+with `frame_gap` seconds of quiet after each, because these radios lose frames sent back to back. Python's `AX25KISSInterface` does not reassemble segments, so
 it only receives packets that fit in one frame.
 
 Received frames are accepted only when addressed to `destination` with no digipeater path, so APRS

@@ -622,7 +622,7 @@ impl Worker {
                 frame.len(),
                 frames.len()
             );
-            gate.on_written(epoch.elapsed());
+            gate.on_written(epoch.elapsed(), framed.len());
             if frames.is_empty() {
                 pending = None;
             }

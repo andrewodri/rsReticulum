@@ -70,6 +70,7 @@ pub struct BenshiKISSInterfaceConfig {
     pub mode: InterfaceMode,
     /// Largest AX.25 frame handed to the radio; larger packets are segmented.
     pub max_frame_size: usize,
+    pub frame_gap: std::time::Duration,
     pub wait_for_clear_channel: bool,
     pub clear_channel_timeout: std::time::Duration,
     pub tx_confirm_timeout: std::time::Duration,
@@ -1717,13 +1718,18 @@ fn synthesize_benshi_kiss(
         None => rns_interface::benshi_kiss::DEFAULT_MAX_FRAME,
         Some(_) => section
             .get_int("max_frame_size")
-            .filter(|v| (rns_interface::benshi_kiss::MIN_MAX_FRAME as i64..=1024).contains(v))
+            .filter(|v| {
+                (rns_interface::benshi_kiss::MIN_MAX_FRAME as i64
+                    ..=rns_interface::benshi_kiss::MAX_MAX_FRAME as i64)
+                    .contains(v)
+            })
             .ok_or_else(|| {
                 invalid(
                     "max_frame_size",
                     format!(
-                        "expected bytes from {} to 1024",
-                        rns_interface::benshi_kiss::MIN_MAX_FRAME
+                        "expected bytes from {} to {}",
+                        rns_interface::benshi_kiss::MIN_MAX_FRAME,
+                        rns_interface::benshi_kiss::MAX_MAX_FRAME
                     ),
                 )
             })? as usize,
@@ -1737,6 +1743,7 @@ fn synthesize_benshi_kiss(
         destination_ssid,
         mode,
         max_frame_size,
+        frame_gap: seconds("frame_gap", 1.0)?,
         wait_for_clear_channel: parse_bool_strict(name, "wait_for_clear_channel", section, true)?,
         clear_channel_timeout: seconds("clear_channel_timeout", 30.0)?,
         tx_confirm_timeout: seconds("tx_confirm_timeout", 10.0)?,
@@ -2440,6 +2447,7 @@ mod tests {
         assert_eq!(c.tx_confirm_timeout.as_secs(), 10);
         assert_eq!(c.clear_channel_timeout.as_secs(), 30);
         assert_eq!(c.max_frame_size, 272);
+        assert_eq!(c.frame_gap.as_secs(), 1);
 
         section.set("ssid", "3");
         section.set("max_frame_size", "256");
@@ -2461,7 +2469,8 @@ mod tests {
             ("callsign", "AB"),
             ("tx_confirm_timeout", "-1"),
             ("max_frame_size", "32"),
-            ("max_frame_size", "2000"),
+            ("max_frame_size", "301"),
+            ("frame_gap", "-2"),
         ] {
             let mut bad = section.clone();
             bad.set(key, value);
