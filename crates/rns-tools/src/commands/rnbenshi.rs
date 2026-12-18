@@ -65,7 +65,7 @@ enum Cmd {
         #[arg(long)]
         callsign: String,
         /// Which path to transmit on
-        #[arg(long, value_enum, default_value_t = Path::Command)]
+        #[arg(long, value_enum, default_value_t = Path::Kiss)]
         via: Path,
         /// Digipeater path, comma separated (e.g. WIDE1-1); empty for none
         #[arg(long, default_value = "WIDE1-1")]
