@@ -89,6 +89,40 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         linger: u64,
     },
+    /// Turn the radio off or on over Bluetooth (SET_HT_ON_OFF), e.g. to try to
+    /// clear a TNC that stopped transmitting
+    Power {
+        device: String,
+        #[arg(value_enum)]
+        action: Power,
+        /// Seconds to stay off during a cycle
+        #[arg(long, default_value_t = 3.0)]
+        wait: f64,
+    },
+    /// Write a run of KISS frame delimiters (0xC0) to the BLE KISS TX
+    /// characteristic, to reset a TNC stuck mid-frame
+    KissFlush {
+        device: String,
+        /// Number of 0xC0 bytes
+        #[arg(long, default_value_t = 32)]
+        count: usize,
+    },
+    /// Send one raw Benshi command (hex, e.g. 0002000403) and print the reply
+    Raw {
+        device: String,
+        hex: String,
+        /// Seconds to wait for a reply
+        #[arg(long, default_value_t = 3.0)]
+        wait: f64,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum Power {
+    Off,
+    On,
+    /// Off, wait, then on
+    Cycle,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -218,8 +252,78 @@ async fn run(args: Args) -> Result<(), String> {
             let _ = p.disconnect().await;
             r
         }
+        Cmd::Power {
+            device,
+            action,
+            wait,
+        } => {
+            let p = connect(&adapter, &device, scan).await?;
+            let r = power_cmd(&p, action, Duration::from_secs_f64(wait.max(0.0))).await;
+            let _ = p.disconnect().await;
+            r
+        }
+        Cmd::KissFlush { device, count } => {
+            let p = connect(&adapter, &device, scan).await?;
+            let r = kiss_flush(&p, count).await;
+            let _ = p.disconnect().await;
+            r
+        }
+        Cmd::Raw { device, hex, wait } => {
+            let p = connect(&adapter, &device, scan).await?;
+            let r = raw_cmd(&p, &hex, Duration::from_secs_f64(wait.max(0.0))).await;
+            let _ = p.disconnect().await;
+            r
+        }
     }
 }
+
+async fn power_cmd(p: &Peripheral, action: Power, wait: Duration) -> Result<(), String> {
+    let mut link = CommandLink::open(p).await?;
+    let set = |on: bool| Message::basic(SET_HT_ON_OFF, [u8::from(on)]);
+    let steps: &[bool] = match action {
+        Power::Off => &[false],
+        Power::On => &[true],
+        Power::Cycle => &[false, true],
+    };
+    for (i, &on) in steps.iter().enumerate() {
+        if i > 0 {
+            log!("waiting {:.1} s", wait.as_secs_f64());
+            tokio::time::sleep(wait).await;
+        }
+        let reply = link.request(&set(on), Duration::from_secs(3)).await?;
+        log!(
+            "power {}: {:?}",
+            if on { "on" } else { "off" },
+            reply.reply_status()
+        );
+    }
+    Ok(())
+}
+
+async fn kiss_flush(p: &Peripheral, count: usize) -> Result<(), String> {
+    let tx = find_char(p, benshi::KISS_TX_CHAR_UUID).ok_or("no BLE KISS TX characteristic")?;
+    let bytes = vec![0xC0u8; count.max(1)];
+    for chunk in bytes.chunks(20) {
+        p.write(&tx, chunk, WriteType::WithResponse)
+            .await
+            .map_err(err("KISS write"))?;
+    }
+    log!("wrote {} KISS delimiter bytes", bytes.len());
+    Ok(())
+}
+
+async fn raw_cmd(p: &Peripheral, hex_msg: &str, wait: Duration) -> Result<(), String> {
+    let bytes = hex::decode(hex_msg.trim()).map_err(err("hex"))?;
+    let msg =
+        Message::parse(&bytes).ok_or("not a Benshi command message (need at least 4 bytes)")?;
+    let mut link = CommandLink::open(p).await?;
+    let reply = link.request(&msg, wait).await?;
+    log!("reply status {:?}", reply.reply_status());
+    Ok(())
+}
+
+/// Basic command 21: the body is one byte, 1 = on, 0 = off.
+const SET_HT_ON_OFF: u16 = 21;
 
 fn err<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> String {
     move |e| format!("{what}: {e}")
