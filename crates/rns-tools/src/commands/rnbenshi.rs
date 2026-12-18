@@ -74,6 +74,11 @@ enum Cmd {
         /// so iGates pass it to APRS-IS and it shows up on aprs.fi.
         #[arg(long, default_value = ">rnbenshi-rs BLE TX test")]
         text: String,
+        /// Send one frame per listed total AX.25 frame size (header included),
+        /// padding the payload with digits, e.g. --sizes 100,200,300,400,516.
+        /// Overrides --count.
+        #[arg(long, value_delimiter = ',')]
+        sizes: Vec<usize>,
         /// Number of frames
         #[arg(short = 'n', long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         count: u32,
@@ -174,6 +179,7 @@ async fn run(args: Args) -> Result<(), String> {
             via,
             path,
             text,
+            sizes,
             count,
             interval,
             linger,
@@ -185,12 +191,26 @@ async fn run(args: Args) -> Result<(), String> {
                 .filter(|d| !d.is_empty())
                 .map(parse_callsign_ssid)
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut frame = ax25_ui_header(("APZRNS", 0), (&src.0, src.1), &digis);
-            frame.extend_from_slice(text.as_bytes());
+            let header = ax25_ui_header(("APZRNS", 0), (&src.0, src.1), &digis);
+            let frames: Vec<Vec<u8>> = if sizes.is_empty() {
+                let mut frame = header.clone();
+                frame.extend_from_slice(text.as_bytes());
+                vec![frame]
+            } else {
+                sizes
+                    .iter()
+                    .map(|&size| padded_frame(&header, size))
+                    .collect::<Result<_, _>>()?
+            };
+            let count = if sizes.is_empty() {
+                count
+            } else {
+                frames.len() as u32
+            };
             let p = connect(&adapter, &device, scan).await?;
             let plan = SendPlan {
                 via,
-                frame,
+                frames,
                 count,
                 interval: Duration::from_secs_f64(interval.max(0.0)),
             };
@@ -534,7 +554,7 @@ impl<'a> CommandLink<'a> {
 
 struct SendPlan {
     via: Path,
-    frame: Vec<u8>,
+    frames: Vec<Vec<u8>>,
     count: u32,
     interval: Duration,
 }
@@ -674,7 +694,8 @@ async fn send_frame(
     match pl.via {
         Path::Kiss => {
             let tx = kiss_tx.ok_or("radio has no BLE KISS TX characteristic; try --via command")?;
-            let bytes = kiss::frame(&pl.frame);
+            let frame = &pl.frames[(n as usize - 1) % pl.frames.len()];
+            let bytes = kiss::frame(frame);
             let chunk = (usize::from(p.mtu()).saturating_sub(3)).max(20);
             let started = Instant::now();
             for part in bytes.chunks(chunk) {
@@ -693,10 +714,11 @@ async fn send_frame(
             if cmd_wr.is_none() {
                 return Err("radio has no Benshi command service; try --via kiss".into());
             }
-            let frags = benshi::fragment_packet(&pl.frame, benshi::MAX_TNC_FRAGMENT);
+            let frame = &pl.frames[(n as usize - 1) % pl.frames.len()];
+            let frags = benshi::fragment_packet(frame, benshi::MAX_TNC_FRAGMENT);
             log!(
                 "frame {n}: {} bytes queued as {} HT_SEND_DATA fragment(s)",
-                pl.frame.len(),
+                frame.len(),
                 frags.len()
             );
             queue.extend(frags);
@@ -728,6 +750,22 @@ async fn send_next_fragment(
 
 /// AX.25 UI header with an optional digipeater path (unlike
 /// `ax25kiss::build_ax25_header`, which has none).
+/// A frame of exactly `size` bytes: `header`, then ">size N " and digits.
+fn padded_frame(header: &[u8], size: usize) -> Result<Vec<u8>, String> {
+    let label = format!(">size {size} ");
+    if size < header.len() + label.len() {
+        return Err(format!("size {size} is smaller than the header and label"));
+    }
+    let mut f = header.to_vec();
+    f.extend_from_slice(label.as_bytes());
+    let mut d = b'0';
+    while f.len() < size {
+        f.push(d);
+        d = if d == b'9' { b'0' } else { d + 1 };
+    }
+    Ok(f)
+}
+
 fn ax25_ui_header(dst: (&str, u8), src: (&str, u8), digis: &[(String, u8)]) -> Vec<u8> {
     fn push(out: &mut Vec<u8>, call: &str, ssid: u8, last: bool) {
         let call = call.as_bytes();
@@ -810,6 +848,11 @@ mod tests {
             "VA3XYZ-7 > APZRNS ctrl 0x03 pid 0xf0, 5 info bytes: \"hello\""
         );
         assert!(describe_ax25(&[1, 2]).starts_with("2 bytes"));
+        let h = ax25_ui_header(("APZRNS", 0), ("VA3XYZ", 0), &[]);
+        let f = padded_frame(&h, 300).unwrap();
+        assert_eq!(f.len(), 300);
+        assert!(f[16..].starts_with(b">size 300 0123"));
+        assert!(padded_frame(&h, 20).is_err());
         // Without a path the header matches the existing AX.25 helper.
         assert_eq!(
             ax25_ui_header(("APZRNS", 0), ("VA3XYZ", 7), &[]),
