@@ -28,9 +28,11 @@ pub mod link;
 pub const HW_MTU: u16 = crate::ax25kiss::HW_MTU;
 /// The radio's TNC is 1200 baud AFSK.
 pub const BITRATE: u64 = 1200;
-/// Largest AX.25 frame (header included) the RT-660 transmits: it keyed up
-/// for 300-byte frames and silently dropped 330-byte ones (firmware 147).
-pub const DEFAULT_MAX_FRAME: usize = 300;
+/// Default largest AX.25 frame: the 16-byte header plus the 256-octet
+/// information field that AX.25 v2.2 sets as the default N1 every station
+/// accepts. The RT-660 (firmware 147) transmits up to at least 300 bytes and
+/// silently drops 330-byte frames, so this also stays under its limit.
+pub const DEFAULT_MAX_FRAME: usize = 272;
 /// Smallest `max_frame_size` that leaves room for a segment header and data.
 pub const MIN_MAX_FRAME: usize = 64;
 /// AX.25 v2.2 segmentation-fragment PID.
@@ -582,6 +584,11 @@ mod tests {
 
     #[test]
     fn large_packets_segment_within_the_limit_and_reassemble() {
+        // A full-size Reticulum packet still takes only two default frames.
+        let frames = build_frames(&[0; 500], ("APZRNS", 0), ("VA3XYZ", 1), DEFAULT_MAX_FRAME);
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|f| f.len() - AX25_HEADER_SIZE <= 256));
+
         let packet: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
         let frames = build_frames(&packet, ("APZRNS", 0), ("VA3XYZ", 1), 300);
         assert_eq!(frames.len(), 2);

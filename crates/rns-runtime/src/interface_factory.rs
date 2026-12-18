@@ -2439,7 +2439,7 @@ mod tests {
         assert!(c.wait_for_clear_channel);
         assert_eq!(c.tx_confirm_timeout.as_secs(), 10);
         assert_eq!(c.clear_channel_timeout.as_secs(), 30);
-        assert_eq!(c.max_frame_size, 300);
+        assert_eq!(c.max_frame_size, 272);
 
         section.set("ssid", "3");
         section.set("max_frame_size", "256");
