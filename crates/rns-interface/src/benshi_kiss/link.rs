@@ -42,41 +42,36 @@ fn uuid(s: &str) -> Uuid {
     Uuid::parse_str(s).expect("constant UUID")
 }
 
-/// A radio found by [`scan_benshi_radios`], for a picker in a UI. Save `id`
-/// as the interface's `device`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BenshiRadio {
-    /// Stable BLE identifier on this host (CoreBluetooth UUID, BlueZ address).
-    pub id: String,
-    pub name: Option<String>,
-    pub rssi: Option<i16>,
-    /// Advertises the BLE KISS service.
-    pub kiss_service: bool,
-    /// Advertises the Benshi command service. CoreBluetooth often hides it
-    /// until connect, so false here does not mean the radio lacks it.
-    pub command_service: bool,
-    /// Already connected to this host, so it is not advertising.
-    pub connected_to_os: bool,
-}
+pub use super::radios::BenshiRadio;
 
 /// Find nearby Benshi radios: those the OS is already connected to, then a
 /// scan of `timeout` for radios advertising the BLE KISS or Benshi command
-/// service or a known radio name.
+/// service or a known radio name. A picker should list only those with
+/// `kiss_service` (see [`super::radios::picker_entries`]).
 pub async fn scan_benshi_radios(timeout: Duration) -> Result<Vec<BenshiRadio>, String> {
     let adapter = crate::ble_rnode::get_adapter()
         .await
         .map_err(|e| e.to_string())?;
     let kiss = uuid(benshi::KISS_SERVICE_UUID);
     let cmd = uuid(benshi::COMMAND_SERVICE_UUID);
+    // Ask by each service on its own, so each flag is known rather than
+    // assumed from a lookup that matches either service.
+    let with_kiss = os_connected_with(&adapter, vec![kiss], None).await;
+    let with_cmd: Vec<String> = os_connected_with(&adapter, vec![cmd], None)
+        .await
+        .iter()
+        .map(|p| p.id().to_string())
+        .collect();
     let mut found: Vec<BenshiRadio> = Vec::new();
-    for p in os_connected(&adapter, None).await {
+    for p in &with_kiss {
         let props = p.properties().await.ok().flatten();
+        let id = p.id().to_string();
         found.push(BenshiRadio {
-            id: p.id().to_string(),
+            command_service: with_cmd.contains(&id) || p.services().iter().any(|s| s.uuid == cmd),
+            id,
             name: props.as_ref().and_then(|pr| pr.local_name.clone()),
             rssi: None,
             kiss_service: true,
-            command_service: p.services().iter().any(|s| s.uuid == cmd),
             connected_to_os: true,
         });
     }
@@ -101,7 +96,7 @@ pub async fn scan_benshi_radios(timeout: Duration) -> Result<Vec<BenshiRadio>, S
         let name = props.local_name.clone();
         let upper = name.as_deref().unwrap_or_default().to_uppercase();
         let kiss_service = props.services.contains(&kiss);
-        let command_service = props.services.contains(&cmd);
+        let command_service = props.services.contains(&cmd) || with_cmd.contains(&id);
         let named = benshi::RADIO_NAMES.iter().any(|n| upper.contains(n));
         if kiss_service || command_service || named {
             found.push(BenshiRadio {
@@ -117,16 +112,86 @@ pub async fn scan_benshi_radios(timeout: Duration) -> Result<Vec<BenshiRadio>, S
     Ok(found)
 }
 
+/// What [`check_benshi_radio`] learned by connecting to a radio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadioCheck {
+    /// BLE identifier on this host.
+    pub id: String,
+    /// The radio's name once connected ("RT-660", where it advertises "RT-6").
+    pub name: Option<String>,
+    /// Has the BLE KISS TX and RX characteristics.
+    pub kiss_service: bool,
+    /// Has the Benshi command write and indicate characteristics.
+    pub command_service: bool,
+}
+
+/// Connect to a radio (identifier, address or name), list its services and
+/// disconnect, for a picker to confirm a choice. Connecting the first time
+/// may bring up the OS pairing prompt, which the user should accept.
+pub async fn check_benshi_radio(
+    device: &str,
+    scan_timeout: Duration,
+) -> Result<RadioCheck, String> {
+    let adapter = tokio::time::timeout(CONNECT_TIMEOUT, crate::ble_rnode::get_adapter())
+        .await
+        .map_err(|_| BenshiFault::Bluetooth("adapter request timed out".into()).to_string())?
+        .map_err(|e| BenshiFault::Bluetooth(e.to_string()).to_string())?;
+    let p = resolve(&adapter, device, scan_timeout)
+        .await
+        .map_err(|f| f.to_string())?;
+    let was_connected = p.is_connected().await.unwrap_or(false);
+    if !was_connected {
+        bounded("connect", CONNECT_TIMEOUT, p.connect())
+            .await
+            .map_err(|e| BenshiFault::ConnectFailed(e).to_string())?;
+    }
+    let discovered = bounded("service discovery", CONNECT_TIMEOUT, p.discover_services()).await;
+    let has = |id: &str| {
+        let id = uuid(id);
+        p.characteristics().iter().any(|c| c.uuid == id)
+    };
+    let check = RadioCheck {
+        id: p.id().to_string(),
+        name: p
+            .properties()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|pr| pr.local_name),
+        kiss_service: has(benshi::KISS_TX_CHAR_UUID) && has(benshi::KISS_RX_CHAR_UUID),
+        command_service: has(benshi::COMMAND_WRITE_CHAR_UUID)
+            && has(benshi::COMMAND_INDICATE_CHAR_UUID),
+    };
+    if !was_connected {
+        let _ = p.disconnect().await;
+    }
+    discovered.map_err(|e| BenshiFault::ConnectFailed(e).to_string())?;
+    Ok(check)
+}
+
 /// Radios the OS holds a connection to (bonded radios stop advertising), plus
 /// on Apple the peripheral with a known identifier.
 async fn os_connected(adapter: &Adapter, device: Option<&str>) -> Vec<Peripheral> {
+    os_connected_with(
+        adapter,
+        vec![
+            uuid(benshi::COMMAND_SERVICE_UUID),
+            uuid(benshi::KISS_SERVICE_UUID),
+        ],
+        device,
+    )
+    .await
+}
+
+async fn os_connected_with(
+    adapter: &Adapter,
+    services: Vec<Uuid>,
+    device: Option<&str>,
+) -> Vec<Peripheral> {
     #[allow(unused_mut)]
     let mut opts = RetrievePeripheralsOptions {
         identifiers: None,
-        services: Some(vec![
-            uuid(benshi::COMMAND_SERVICE_UUID),
-            uuid(benshi::KISS_SERVICE_UUID),
-        ]),
+        services: Some(services),
     };
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let Some(id) = device.and_then(|d| Uuid::parse_str(d.trim()).ok()) {

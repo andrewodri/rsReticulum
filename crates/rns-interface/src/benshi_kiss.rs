@@ -23,6 +23,7 @@ use crate::traits::InterfaceMode;
 
 #[cfg(feature = "ble")]
 pub mod link;
+pub mod radios;
 
 /// Same ceiling as `AX25KISSInterface`.
 pub const HW_MTU: u16 = crate::ax25kiss::HW_MTU;

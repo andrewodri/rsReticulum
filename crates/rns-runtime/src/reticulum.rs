@@ -11383,9 +11383,18 @@ async fn spawn_configured_interface_driver(
         }
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BenshiKISS(c) => {
+            let device =
+                rns_interface::benshi_kiss::radios::resolve_device_in(storage_dir, &c.device)
+                    .map_err(|e| format!("BenshiKISS: {e}"))?;
+            if device != c.device.trim() {
+                tracing::info!(
+                    "BenshiKISSInterface[{}]: using saved radio {device}",
+                    c.name
+                );
+            }
             let mut config = rns_interface::benshi_kiss::BenshiKISSConfig::new(
                 &c.name,
-                &c.device,
+                &device,
                 &c.callsign,
                 c.ssid,
             );
