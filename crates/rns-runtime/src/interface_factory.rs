@@ -51,6 +51,29 @@ pub enum InterfaceConfig {
     BleRNode(BleRNodeInterfaceConfig),
     #[cfg(feature = "ble")]
     BlePeer(BlePeerInterfaceConfig),
+    #[cfg(feature = "ble")]
+    BenshiKISS(BenshiKISSInterfaceConfig),
+}
+
+/// AX.25 over a Benshi radio's built-in TNC via Bluetooth LE
+/// (`BenshiKISSInterface`).
+#[cfg(feature = "ble")]
+#[derive(Debug, Clone)]
+pub struct BenshiKISSInterfaceConfig {
+    pub name: String,
+    /// Saved BLE identifier or radio name.
+    pub device: String,
+    pub callsign: String,
+    pub ssid: u8,
+    pub destination: String,
+    pub destination_ssid: u8,
+    pub mode: InterfaceMode,
+    /// Largest AX.25 frame handed to the radio; larger packets are segmented.
+    pub max_frame_size: usize,
+    pub frame_gap: std::time::Duration,
+    pub wait_for_clear_channel: bool,
+    pub clear_channel_timeout: std::time::Duration,
+    pub tx_confirm_timeout: std::time::Duration,
 }
 
 /// Bluetooth Peer mesh (`BLEPeerInterface`). One per process.
@@ -778,6 +801,12 @@ pub fn synthesize_interface(
         }
         #[cfg(feature = "ble")]
         "BLEPeerInterface" => synthesize_ble_peer(name, section),
+        #[cfg(feature = "ble")]
+        "BenshiKISSInterface" => synthesize_benshi_kiss(name, section, mode),
+        #[cfg(not(feature = "ble"))]
+        "BenshiKISSInterface" => Err(InterfaceFactoryError::Disabled(format!(
+            "BenshiKISSInterface '{name}' needs the 'ble' feature, which this build lacks"
+        ))),
         #[cfg(not(feature = "ble"))]
         "BLEPeerInterface" => Err(InterfaceFactoryError::Disabled(format!(
             "BLEPeerInterface '{name}' needs the 'ble' feature, which this build lacks"
@@ -1635,6 +1664,92 @@ fn synthesize_ble_peer(
     }))
 }
 
+/// `device` and `callsign` are required. `callsign` may carry its SSID
+/// (`VA3XYZ-7`), or set `ssid`; the default is 0. `destination` defaults to
+/// `APZRNS`, the destination `AX25KISSInterface` uses.
+#[cfg(feature = "ble")]
+fn synthesize_benshi_kiss(
+    name: &str,
+    section: &ConfigSection,
+    mode: InterfaceMode,
+) -> Result<InterfaceConfig, InterfaceFactoryError> {
+    let invalid = |field: &str, message: String| InterfaceFactoryError::InvalidValue {
+        field: format!("{name}.{field}"),
+        message,
+    };
+    let required = |field: &str| {
+        section
+            .get(field)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| InterfaceFactoryError::MissingField {
+                name: name.to_string(),
+                field: field.to_string(),
+            })
+    };
+    let device = required("device")?.to_string();
+    let (callsign, call_ssid) = rns_interface::ax25kiss::parse_callsign_ssid(required("callsign")?)
+        .map_err(|e| invalid("callsign", e))?;
+    let ssid = match section.get("ssid") {
+        None => call_ssid,
+        Some(_) => section
+            .get_int("ssid")
+            .filter(|v| (0..=15).contains(v))
+            .ok_or_else(|| invalid("ssid", "expected a whole number from 0 to 15".into()))?
+            as u8,
+    };
+    let (destination, destination_ssid) = match section.get("destination") {
+        None => ("APZRNS".to_string(), 0),
+        Some(d) => rns_interface::ax25kiss::parse_callsign_ssid(d.trim())
+            .map_err(|e| invalid("destination", e))?,
+    };
+    let seconds =
+        |field: &str, default: f64| -> Result<std::time::Duration, InterfaceFactoryError> {
+            match section.get(field) {
+                None => Ok(std::time::Duration::from_secs_f64(default)),
+                Some(_) => section
+                    .get_float(field)
+                    .filter(|v| v.is_finite() && (0.0..=3600.0).contains(v))
+                    .map(std::time::Duration::from_secs_f64)
+                    .ok_or_else(|| invalid(field, "expected seconds from 0 to 3600".into())),
+            }
+        };
+    let max_frame_size = match section.get("max_frame_size") {
+        None => rns_interface::benshi_kiss::DEFAULT_MAX_FRAME,
+        Some(_) => section
+            .get_int("max_frame_size")
+            .filter(|v| {
+                (rns_interface::benshi_kiss::MIN_MAX_FRAME as i64
+                    ..=rns_interface::benshi_kiss::MAX_MAX_FRAME as i64)
+                    .contains(v)
+            })
+            .ok_or_else(|| {
+                invalid(
+                    "max_frame_size",
+                    format!(
+                        "expected bytes from {} to {}",
+                        rns_interface::benshi_kiss::MIN_MAX_FRAME,
+                        rns_interface::benshi_kiss::MAX_MAX_FRAME
+                    ),
+                )
+            })? as usize,
+    };
+    Ok(InterfaceConfig::BenshiKISS(BenshiKISSInterfaceConfig {
+        name: name.to_string(),
+        device,
+        callsign,
+        ssid,
+        destination,
+        destination_ssid,
+        mode,
+        max_frame_size,
+        frame_gap: seconds("frame_gap", 0.25)?,
+        wait_for_clear_channel: parse_bool_strict(name, "wait_for_clear_channel", section, true)?,
+        clear_channel_timeout: seconds("clear_channel_timeout", 30.0)?,
+        tx_confirm_timeout: seconds("tx_confirm_timeout", 10.0)?,
+    }))
+}
+
 fn synthesize_local(
     name: &str,
     section: &ConfigSection,
@@ -2224,6 +2339,7 @@ impl InterfacePostInit {
                     "SerialInterface"
                         | "KISSInterface"
                         | "AX25KISSInterface"
+                        | "BenshiKISSInterface"
                         | "RNodeInterface"
                         | "RNodeMultiInterface"
                 )
@@ -2234,6 +2350,7 @@ impl InterfacePostInit {
                     "SerialInterface"
                         | "KISSInterface"
                         | "AX25KISSInterface"
+                        | "BenshiKISSInterface"
                         | "RNodeInterface"
                         | "RNodeMultiInterface"
                         | "UDPInterface"
@@ -2301,12 +2418,71 @@ pub fn default_ifac_size_for(config: &InterfaceConfig) -> usize {
         InterfaceConfig::RNode(_) => 8,
         InterfaceConfig::Local(_) | InterfaceConfig::Pipe(_) => 8,
         #[cfg(feature = "ble")]
-        InterfaceConfig::BleRNode(_) | InterfaceConfig::BlePeer(_) => 8,
+        InterfaceConfig::BleRNode(_)
+        | InterfaceConfig::BlePeer(_)
+        | InterfaceConfig::BenshiKISS(_) => 8,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "ble")]
+    #[test]
+    fn benshi_kiss_section_parses_with_defaults_and_overrides() {
+        let mut section = ConfigSection::default();
+        section.set("type", "BenshiKISSInterface");
+        section.set("enabled", "yes");
+        section.set("device", "RT-660");
+        section.set("callsign", "va3xyz-7");
+        let InterfaceConfig::BenshiKISS(c) = synthesize_interface("Radio", &section).unwrap()
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(
+            (c.device.as_str(), c.callsign.as_str(), c.ssid),
+            ("RT-660", "VA3XYZ", 7)
+        );
+        assert_eq!((c.destination.as_str(), c.destination_ssid), ("APZRNS", 0));
+        assert!(c.wait_for_clear_channel);
+        assert_eq!(c.tx_confirm_timeout.as_secs(), 10);
+        assert_eq!(c.clear_channel_timeout.as_secs(), 30);
+        assert_eq!(c.max_frame_size, 272);
+        assert_eq!(c.frame_gap.as_millis(), 250);
+
+        section.set("ssid", "3");
+        section.set("max_frame_size", "256");
+        section.set("destination", "APRNS-1");
+        section.set("wait_for_clear_channel", "no");
+        section.set("tx_confirm_timeout", "4.5");
+        let InterfaceConfig::BenshiKISS(c) = synthesize_interface("Radio", &section).unwrap()
+        else {
+            panic!("wrong variant");
+        };
+        assert_eq!(c.ssid, 3);
+        assert_eq!((c.destination.as_str(), c.destination_ssid), ("APRNS", 1));
+        assert!(!c.wait_for_clear_channel);
+        assert_eq!(c.tx_confirm_timeout.as_millis(), 4500);
+        assert_eq!(c.max_frame_size, 256);
+
+        for (key, value) in [
+            ("ssid", "16"),
+            ("callsign", "AB"),
+            ("tx_confirm_timeout", "-1"),
+            ("max_frame_size", "32"),
+            ("max_frame_size", "301"),
+            ("frame_gap", "-2"),
+        ] {
+            let mut bad = section.clone();
+            bad.set(key, value);
+            assert!(
+                synthesize_interface("Radio", &bad).is_err(),
+                "{key}={value}"
+            );
+        }
+        let mut missing = section.clone();
+        missing.set("device", "");
+        assert!(synthesize_interface("Radio", &missing).is_err());
+    }
 
     /// The classes that set `shared_medium = True` in Python 1.6.1
     /// (`RNS/Interfaces/*.py`); the base class leaves it false.
