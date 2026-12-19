@@ -314,7 +314,10 @@ it only receives packets that fit in one frame.
 Received frames are accepted only when addressed to `destination` with no digipeater path, so APRS
 traffic on a shared channel is ignored. When the radio offers its Benshi command service, the interface
 holds frames while the channel is busy, and logs a warning when the radio accepts a frame but does not
-transmit it within `tx_confirm_timeout`; after three in a row it reconnects. Lost links are retried with
+transmit it within `tx_confirm_timeout`. After three in a row it reports that the radio has stopped
+transmitting. An RT-660 gets into this state after being sent an oversized frame: it keeps receiving, but
+only turning it off and on at the radio clears it (reconnecting, a KISS flush or a Bluetooth power
+command does not). The interface stays connected and receiving meanwhile. Lost links are retried with
 a backoff from 2 to 60 seconds. `rnbenshi-rs radios` (built with `--features ble`) lists nearby radios and
 their identifiers.
 

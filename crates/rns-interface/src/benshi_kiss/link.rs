@@ -35,7 +35,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const GATT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A session that stayed up this long resets the reconnect backoff.
 const STABLE_SESSION: Duration = Duration::from_secs(60);
-/// Consecutive frames the radio fails to transmit before reconnecting.
+/// Consecutive frames the radio fails to transmit before it counts as stuck.
 const UNCONFIRMED_LIMIT: u32 = 3;
 
 fn uuid(s: &str) -> Uuid {
@@ -411,6 +411,10 @@ impl Worker {
                 "BenshiKISSInterface[{name}]: {fault}; retrying in {}s",
                 retry_in.as_secs()
             ),
+            BenshiLinkState::TransmitStuck => tracing::error!(
+                "BenshiKISSInterface[{name}]: {}",
+                BenshiFault::TransmitStuck
+            ),
             BenshiLinkState::Stopped => tracing::info!("BenshiKISSInterface[{name}]: stopped"),
         }
         self.state.send_replace(s);
@@ -524,6 +528,13 @@ impl Worker {
                         && let Some(st) = Message::parse(&n.value).and_then(|m| m.ht_status_event())
                     {
                         if st.in_tx {
+                            if unconfirmed >= UNCONFIRMED_LIMIT {
+                                tracing::info!(
+                                    "BenshiKISSInterface[{}]: the radio is transmitting again",
+                                    self.config.name
+                                );
+                                self.set_state(BenshiLinkState::Online { status: has_status });
+                            }
                             unconfirmed = 0;
                         }
                         tracing::debug!(
@@ -542,14 +553,17 @@ impl Worker {
                 _ = self.background.offered(), if pending.is_none() => {}
                 _ = tick.tick() => {
                     if gate.tx_overdue(epoch.elapsed()) {
-                        unconfirmed += 1;
-                        tracing::warn!(
-                            "BenshiKISSInterface[{}]: {}",
-                            self.config.name,
-                            BenshiFault::TxNotConfirmed
-                        );
-                        if unconfirmed >= UNCONFIRMED_LIMIT {
-                            return End::Fault(BenshiFault::TxNotConfirmed);
+                        unconfirmed = unconfirmed.saturating_add(1);
+                        if unconfirmed < UNCONFIRMED_LIMIT {
+                            tracing::warn!(
+                                "BenshiKISSInterface[{}]: {}",
+                                self.config.name,
+                                BenshiFault::TxNotConfirmed
+                            );
+                        } else if unconfirmed == UNCONFIRMED_LIMIT {
+                            // Reconnecting does not clear this (seen on an
+                            // RT-660), so stay connected and keep receiving.
+                            self.set_state(BenshiLinkState::TransmitStuck);
                         }
                     }
                     if last_link_check.elapsed() >= Duration::from_secs(2) {

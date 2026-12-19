@@ -135,6 +135,10 @@ pub enum BenshiLinkState {
     Online {
         status: bool,
     },
+    /// Connected and still receiving, but the radio has stopped keying up for
+    /// our frames ([`BenshiFault::TransmitStuck`]). Frames are still offered
+    /// to it, and the state returns to `Online` once it transmits again.
+    TransmitStuck,
     /// Waiting to retry after a fault.
     Offline {
         fault: BenshiFault,
@@ -161,6 +165,8 @@ pub enum BenshiFault {
     WriteFailed(String),
     /// The radio accepted a frame but never keyed up: it is holding frames.
     TxNotConfirmed,
+    /// Several frames in a row were not transmitted while reception works.
+    TransmitStuck,
 }
 
 impl std::fmt::Display for BenshiFault {
@@ -183,11 +189,12 @@ impl std::fmt::Display for BenshiFault {
                 "the radio has no BLE KISS service; check its KISS TNC is supported and enabled"
             ),
             Self::Disconnected => write!(f, "the radio disconnected"),
-            Self::WriteFailed(e) => write!(f, "write to the radio failed ({e})"),
-            Self::TxNotConfirmed => write!(
+            Self::TransmitStuck => write!(
                 f,
-                "the radio accepted a frame but did not transmit it; it may be holding frames, and power-cycling it usually clears this"
+                "the radio has stopped transmitting but still receives; turn it off and on at the radio to fix this (RT-660s do this after being sent a frame over about 300 bytes, for example by another app)"
             ),
+            Self::WriteFailed(e) => write!(f, "write to the radio failed ({e})"),
+            Self::TxNotConfirmed => write!(f, "the radio accepted a frame but did not transmit it"),
         }
     }
 }
