@@ -2352,7 +2352,7 @@ static LINUX_BLUER_SESSION: tokio::sync::OnceCell<bluer::Session> =
     tokio::sync::OnceCell::const_new();
 
 #[cfg(target_os = "linux")]
-async fn linux_bluer_session() -> Result<&'static bluer::Session, InterfaceError> {
+pub(crate) async fn linux_bluer_session() -> Result<&'static bluer::Session, InterfaceError> {
     LINUX_BLUER_SESSION
         .get_or_try_init(|| async {
             bluer::Session::new()

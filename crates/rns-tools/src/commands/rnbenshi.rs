@@ -742,7 +742,18 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
         let m = Message::register_notification(benshi::EVENT_HT_STATUS_CHANGED);
         p.write(wr, &m.to_bytes(), WriteType::WithResponse)
             .await
-            .map_err(err("register notification"))?;
+            .map_err(|e| {
+                let e = e.to_string();
+                if rns_interface::benshi_kiss::is_pairing_error(&e) {
+                    format!(
+                        "register notification: {e}\n{}; {}",
+                        "the radio's pairing with this computer is out of date (the radio was reset or paired with another device)",
+                        rns_interface::benshi_kiss::PAIRING_FIX
+                    )
+                } else {
+                    format!("register notification: {e}")
+                }
+            })?;
         log!(
             "cmd > {} (register HT_STATUS_CHANGED)",
             hex::encode(m.to_bytes())

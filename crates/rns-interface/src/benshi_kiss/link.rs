@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use super::{
     BITRATE, BenshiFault, BenshiKISSConfig, BenshiLinkState, HW_MTU, Reassembler, Received,
-    TxDecision, TxGate, build_frames, classify_frame, device_matches, next_backoff,
+    TxDecision, TxGate, build_frames, classify_frame, device_matches, is_pairing_error,
+    next_backoff,
 };
 use crate::ax25kiss::AX25_HEADER_SIZE;
 use crate::background_announce::BackgroundAnnounceReceiver;
@@ -281,7 +282,39 @@ struct Session {
     write_chunk: usize,
 }
 
-async fn open_session(p: Peripheral) -> Result<Session, BenshiFault> {
+/// Remove the host's pairing with the radio so the next connection pairs
+/// afresh. Only BlueZ lets an app do this; CoreBluetooth and Android keep
+/// pairings to the system settings.
+#[cfg(target_os = "linux")]
+async fn forget_pairing(p: &Peripheral) -> Result<(), String> {
+    let address = p
+        .properties()
+        .await
+        .ok()
+        .flatten()
+        .map(|pr| pr.address)
+        .ok_or("radio address unknown")?;
+    let session = crate::ble_rnode::linux_bluer_session()
+        .await
+        .map_err(|e| e.to_string())?;
+    let adapter = session.default_adapter().await.map_err(|e| e.to_string())?;
+    bounded(
+        "remove pairing",
+        GATT_TIMEOUT,
+        adapter.remove_device(bluer::Address::new(address.into_inner())),
+    )
+    .await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn forget_pairing(_: &Peripheral) -> Result<(), String> {
+    Err("this platform keeps pairings to its Bluetooth settings".into())
+}
+
+/// Open a session. With `may_repair`, an out-of-date pairing is removed
+/// where the platform allows it and the session ends with
+/// [`BenshiFault::Repairing`], so the next attempt pairs again.
+async fn open_session(p: Peripheral, may_repair: bool) -> Result<Session, BenshiFault> {
     if !p.is_connected().await.unwrap_or(false) {
         bounded("connect", CONNECT_TIMEOUT, p.connect())
             .await
@@ -329,6 +362,22 @@ async fn open_session(p: Peripheral) -> Result<Session, BenshiFault> {
         };
         match status.await {
             Ok(()) => cmd_indicate = Some(ind.uuid),
+            Err(e) if is_pairing_error(&e) => {
+                if may_repair {
+                    match forget_pairing(&p).await {
+                        Ok(()) => {
+                            let _ = p.disconnect().await;
+                            return Err(BenshiFault::Repairing);
+                        }
+                        Err(why) => tracing::debug!("Benshi: can't remove the pairing: {why}"),
+                    }
+                }
+                // Packets still flow over BLE KISS, which needs no pairing.
+                tracing::error!(
+                    "Benshi: {} ({e}); continuing without radio status",
+                    BenshiFault::PairingOutOfDate
+                );
+            }
             Err(e) => {
                 tracing::warn!("Benshi: radio status unavailable, continuing without it: {e}")
             }
@@ -389,6 +438,7 @@ pub async fn spawn_benshi_kiss_interface(
         rxb: rxb.clone(),
         txb: txb.clone(),
         state: state_tx,
+        repaired: false,
     };
     let read_task = tokio::spawn(worker.run());
     Ok(SpawnedBenshiInterface {
@@ -432,6 +482,9 @@ struct Worker {
     rxb: Arc<AtomicU64>,
     txb: Arc<AtomicU64>,
     state: watch::Sender<BenshiLinkState>,
+    /// An out-of-date pairing was removed and not yet replaced by a working
+    /// one; don't remove it again (that could loop).
+    repaired: bool,
 }
 
 /// Why a session ended.
@@ -548,9 +601,19 @@ impl Worker {
             };
         tracing::debug!("BenshiKISSInterface[{name}]: radio is {}", peripheral.id());
         self.set_state(BenshiLinkState::Connecting);
-        let session = match open_session(peripheral).await {
-            Ok(s) => s,
-            Err(f) => return End::Fault(f),
+        let session = match open_session(peripheral, !self.repaired).await {
+            Ok(s) => {
+                if s.cmd_indicate.is_some() {
+                    self.repaired = false;
+                }
+                s
+            }
+            Err(f) => {
+                if f == BenshiFault::Repairing {
+                    self.repaired = true;
+                }
+                return End::Fault(f);
+            }
         };
         let end = self.serve(&session).await;
         if !matches!(end, End::Fault(BenshiFault::Disconnected)) {
