@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use rns_interface::ax25kiss::parse_callsign_ssid;
 use rns_interface::benshi::{self, DevInfo, FragmentReassembler, Message};
+use rns_interface::benshi_kiss::radios::{PickerEntry, RadioStore, SavedRadio, picker_entries};
 use rns_interface::kiss::{self, KissDeframer};
 
 #[derive(Parser)]
@@ -34,6 +35,9 @@ struct Args {
     /// Seconds to scan before giving up on finding the device
     #[arg(long, default_value_t = 10, global = true)]
     scan_secs: u64,
+    /// Reticulum config directory whose storage holds the saved radios
+    #[arg(long, global = true)]
+    config: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -46,6 +50,26 @@ enum Cmd {
     },
     /// List radios the way an app's picker would (BenshiKISSInterface discovery)
     Radios,
+    /// Pick a radio with the BLE KISS service, give it a nickname, save it,
+    /// and optionally make it the default that BenshiKISSInterface connects
+    /// to when its `device` is left out
+    Pick {
+        /// Turn on frequency and radio control for the picked radio: list only
+        /// radios that have the Benshi command service (feature toggle; radio
+        /// control is not implemented yet)
+        #[arg(long, conflicts_with = "no_radio_control")]
+        radio_control: bool,
+        /// Turn radio control off for the picked radio
+        #[arg(long)]
+        no_radio_control: bool,
+    },
+    /// List saved radios
+    Saved,
+    /// Forget a saved radio
+    Forget {
+        /// Identifier or nickname
+        radio: String,
+    },
     /// Connect, dump services and characteristics, and query device info
     Inspect {
         /// Device name (substring, case-insensitive), identifier or address
@@ -162,6 +186,21 @@ pub fn main() {
 }
 
 async fn run(args: Args) -> Result<(), String> {
+    let store_path = store_path(args.config.as_deref());
+    // Saved-radio commands need no Bluetooth.
+    match &args.command {
+        Cmd::Saved => return saved_cmd(&store_path),
+        Cmd::Forget { radio } => {
+            let mut store = RadioStore::load(&store_path)?;
+            let r = store
+                .forget(radio)
+                .ok_or_else(|| format!("no saved radio {radio}"))?;
+            store.save(&store_path)?;
+            println!("forgot {} ({})", r.label(), r.id);
+            return Ok(());
+        }
+        _ => {}
+    }
     let manager = Manager::new().await.map_err(err("BLE manager"))?;
     let adapter = manager
         .adapters()
@@ -171,7 +210,21 @@ async fn run(args: Args) -> Result<(), String> {
         .next()
         .ok_or("no Bluetooth adapter found (on macOS, allow Bluetooth for your terminal app in System Settings > Privacy & Security > Bluetooth)")?;
     let scan = Duration::from_secs(args.scan_secs);
+    // Device arguments may also name a saved radio's nickname, or "default".
+    let saved = |device: String| saved_device(&store_path, device);
     match args.command {
+        Cmd::Pick {
+            radio_control,
+            no_radio_control,
+        } => {
+            let toggle = match (radio_control, no_radio_control) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            pick_cmd(&store_path, scan, toggle).await
+        }
+        Cmd::Saved | Cmd::Forget { .. } => unreachable!("handled above"),
         Cmd::Scan { all } => scan_cmd(&adapter, scan, all).await,
         Cmd::Radios => {
             let radios = rns_interface::benshi_kiss::link::scan_benshi_radios(scan).await?;
@@ -196,12 +249,14 @@ async fn run(args: Args) -> Result<(), String> {
             Ok(())
         }
         Cmd::Inspect { device } => {
+            let device = saved(device)?;
             let p = connect(&adapter, &device, scan).await?;
             let r = inspect(&p).await;
             let _ = p.disconnect().await;
             r
         }
         Cmd::Listen { device, secs } => {
+            let device = saved(device)?;
             let p = connect(&adapter, &device, scan).await?;
             let r = listen(&p, secs, None).await;
             let _ = p.disconnect().await;
@@ -241,6 +296,7 @@ async fn run(args: Args) -> Result<(), String> {
             } else {
                 frames.len() as u32
             };
+            let device = saved(device)?;
             let p = connect(&adapter, &device, scan).await?;
             let plan = SendPlan {
                 via,
@@ -257,18 +313,21 @@ async fn run(args: Args) -> Result<(), String> {
             action,
             wait,
         } => {
+            let device = saved(device)?;
             let p = connect(&adapter, &device, scan).await?;
             let r = power_cmd(&p, action, Duration::from_secs_f64(wait.max(0.0))).await;
             let _ = p.disconnect().await;
             r
         }
         Cmd::KissFlush { device, count } => {
+            let device = saved(device)?;
             let p = connect(&adapter, &device, scan).await?;
             let r = kiss_flush(&p, count).await;
             let _ = p.disconnect().await;
             r
         }
         Cmd::Raw { device, hex, wait } => {
+            let device = saved(device)?;
             let p = connect(&adapter, &device, scan).await?;
             let r = raw_cmd(&p, &hex, Duration::from_secs_f64(wait.max(0.0))).await;
             let _ = p.disconnect().await;
@@ -683,7 +742,18 @@ async fn listen(p: &Peripheral, secs: u64, plan: Option<SendPlan>) -> Result<(),
         let m = Message::register_notification(benshi::EVENT_HT_STATUS_CHANGED);
         p.write(wr, &m.to_bytes(), WriteType::WithResponse)
             .await
-            .map_err(err("register notification"))?;
+            .map_err(|e| {
+                let e = e.to_string();
+                if rns_interface::benshi_kiss::is_pairing_error(&e) {
+                    format!(
+                        "register notification: {e}\n{}; {}",
+                        "the radio's pairing with this computer is out of date (the radio was reset or paired with another device)",
+                        rns_interface::benshi_kiss::PAIRING_FIX
+                    )
+                } else {
+                    format!("register notification: {e}")
+                }
+            })?;
         log!(
             "cmd > {} (register HT_STATUS_CHANGED)",
             hex::encode(m.to_bytes())
@@ -936,6 +1006,261 @@ fn describe_ax25(frame: &[u8]) -> String {
             hex::encode(info)
         }
     )
+}
+
+// ---- Radio picker ---------------------------------------------------------
+
+fn store_path(config: Option<&str>) -> std::path::PathBuf {
+    let dir = rns_runtime::platform::resolve_config_dir(config);
+    RadioStore::path_in(&rns_runtime::platform::StoragePaths::from_config_dir(&dir).storage_dir)
+}
+
+/// A device argument naming a saved radio (nickname or "default") becomes its
+/// identifier; anything else is used as it is.
+fn saved_device(path: &std::path::Path, device: String) -> Result<String, String> {
+    let resolved = match RadioStore::load(path) {
+        Ok(store) => store.resolve_device(&device)?,
+        Err(e) if device.trim().eq_ignore_ascii_case("default") => return Err(e),
+        Err(e) => {
+            log!("{e}; using {device:?} as given");
+            device.trim().to_string()
+        }
+    };
+    if resolved != device.trim() {
+        log!("using saved radio {resolved}");
+    }
+    Ok(resolved)
+}
+
+async fn prompt(question: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        print!("{question}");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim().to_string()),
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn command_label(c: Option<bool>) -> &'static str {
+    match c {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "?",
+    }
+}
+
+fn print_rows(rows: &[PickerEntry]) {
+    println!(
+        "  {:>2}  {:<10} {:<16} {:<38} {:>6}  {:<7} Status",
+        "#", "Name", "Nickname", "Id", "Signal", "Command"
+    );
+    for (i, r) in rows.iter().enumerate() {
+        let mut status = Vec::new();
+        if r.is_default {
+            status.push("default");
+        } else if r.saved {
+            status.push("saved");
+        }
+        if !r.in_range {
+            status.push("not seen in scan");
+        } else if r.connected_to_os {
+            status.push("connected to this computer");
+        }
+        println!(
+            "  {:>2}  {:<10} {:<16} {:<38} {:>6}  {:<7} {}",
+            i + 1,
+            r.name.as_deref().unwrap_or("?"),
+            r.nickname.as_deref().unwrap_or("-"),
+            r.id,
+            r.rssi.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+            command_label(r.command_service),
+            status.join(", ")
+        );
+    }
+}
+
+/// Scan, list radios with the BLE KISS service, and save the one picked.
+async fn pick_cmd(
+    path: &std::path::Path,
+    scan: Duration,
+    radio_control: Option<bool>,
+) -> Result<(), String> {
+    let require_command = radio_control == Some(true);
+    let row = loop {
+        println!(
+            "Looking for radios with the BLE KISS service{} ({} s)…",
+            if require_command {
+                " and the Benshi command service"
+            } else {
+                ""
+            },
+            scan.as_secs()
+        );
+        let found = rns_interface::benshi_kiss::link::scan_benshi_radios(scan).await?;
+        let store = RadioStore::load(path)?;
+        let rows = picker_entries(&found, &store, require_command);
+        if rows.is_empty() {
+            println!(
+                "No radios found. Check the radio and Bluetooth are on, and that the radio's phone app is disconnected."
+            );
+        } else {
+            print_rows(&rows);
+            if rows.iter().any(|r| r.command_service.is_none()) {
+                println!(
+                    "  Command ? = the radio doesn't advertise the Benshi command service; it is checked when you pick it."
+                );
+            }
+        }
+        let Some(answer) =
+            prompt("Pick a radio by number, r to scan again, q to quit: ".into()).await
+        else {
+            return Ok(());
+        };
+        match answer.to_lowercase().as_str() {
+            "q" | "quit" => return Ok(()),
+            "r" | "" => continue,
+            n => match n.parse::<usize>() {
+                Ok(i) if (1..=rows.len()).contains(&i) => break rows[i - 1].clone(),
+                _ => println!("{answer:?} is not on the list"),
+            },
+        }
+    };
+
+    let mut store = RadioStore::load(path)?;
+    let mut radio = store
+        .get(&row.id)
+        .cloned()
+        .unwrap_or_else(|| SavedRadio::new(&row.id));
+    // A paired radio often isn't seen by a scan (it advertises only to the
+    // host it is paired with), but can still be connected to by identifier,
+    // so saved radios are checked too.
+    println!(
+        "Connecting to {} to check it (accept the pairing prompt if one appears)…",
+        row.name.as_deref().unwrap_or(&row.id)
+    );
+    match rns_interface::benshi_kiss::link::check_benshi_radio(&row.id, scan).await {
+        Ok(check) => {
+            if !check.kiss_service {
+                return Err("this radio has no BLE KISS service, so Reticulum can't use it".into());
+            }
+            if require_command && !check.command_service {
+                return Err(
+                    "this radio has no Benshi command service, so radio control can't be turned on"
+                        .into(),
+                );
+            }
+            if check.name.is_some() {
+                radio.name = check.name;
+            }
+            radio.command_service = Some(check.command_service);
+        }
+        Err(e) if !row.in_range => {
+            println!("Couldn't reach it ({e}); you can still change its nickname and default.");
+        }
+        Err(e) => return Err(e),
+    }
+    if let Some(on) = radio_control {
+        radio.radio_control = on;
+    }
+    println!(
+        "  Name:            {}",
+        radio.name.as_deref().unwrap_or("?")
+    );
+    println!("  Id:              {}", radio.id);
+    println!(
+        "  Command service: {}",
+        command_label(radio.command_service)
+    );
+    println!(
+        "  Radio control:   {}",
+        if radio.radio_control { "on" } else { "off" }
+    );
+
+    store.upsert(SavedRadio {
+        nickname: None,
+        ..radio.clone()
+    })?;
+    loop {
+        let current = radio.nickname.clone().unwrap_or_default();
+        let q = if current.is_empty() {
+            "Nickname (Enter for none): ".to_string()
+        } else {
+            format!("Nickname [{current}] (Enter keeps it, - clears it): ")
+        };
+        let Some(answer) = prompt(q).await else {
+            return Ok(());
+        };
+        let nickname = match answer.as_str() {
+            "" => radio.nickname.clone(),
+            "-" => None,
+            n => Some(n.to_string()),
+        };
+        match store.set_nickname(&radio.id, nickname.as_deref()) {
+            Ok(()) => break,
+            Err(e) => println!("{e}"),
+        }
+    }
+
+    let is_default = store.is_default(&radio.id);
+    let suggest = is_default || store.default_radio().is_none();
+    let q = format!(
+        "Connect to this radio automatically (make it the default)? {} ",
+        if suggest { "[Y/n]" } else { "[y/N]" }
+    );
+    let Some(answer) = prompt(q).await else {
+        return Ok(());
+    };
+    let make_default = match answer.to_lowercase().as_str() {
+        "" => suggest,
+        a => a.starts_with('y'),
+    };
+    if make_default {
+        store.set_default(Some(&radio.id))?;
+    } else if is_default {
+        store.set_default(None)?;
+    }
+    store.save(path)?;
+    let saved = store.get(&radio.id).cloned().unwrap_or(radio);
+    println!("Saved {} to {}.", saved.label(), path.display());
+    if make_default {
+        println!(
+            "BenshiKISSInterface connects to it when the interface's device is left out or set to \"default\"."
+        );
+    }
+    Ok(())
+}
+
+fn saved_cmd(path: &std::path::Path) -> Result<(), String> {
+    let store = RadioStore::load(path)?;
+    if store.radios.is_empty() {
+        println!("no saved radios; pick one with `rnbenshi-rs pick`");
+        return Ok(());
+    }
+    let rows = picker_entries(&[], &store, false);
+    println!(
+        "  {:<10} {:<16} {:<38} {:<7} {:<13} Default",
+        "Name", "Nickname", "Id", "Command", "Radio control"
+    );
+    for r in rows {
+        println!(
+            "  {:<10} {:<16} {:<38} {:<7} {:<13} {}",
+            r.name.as_deref().unwrap_or("?"),
+            r.nickname.as_deref().unwrap_or("-"),
+            r.id,
+            command_label(r.command_service),
+            if r.radio_control { "on" } else { "off" },
+            if r.is_default { "yes" } else { "" }
+        );
+    }
+    println!("saved in {}", path.display());
+    Ok(())
 }
 
 #[cfg(test)]

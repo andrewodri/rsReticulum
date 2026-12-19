@@ -61,7 +61,8 @@ pub enum InterfaceConfig {
 #[derive(Debug, Clone)]
 pub struct BenshiKISSInterfaceConfig {
     pub name: String,
-    /// Saved BLE identifier or radio name.
+    /// Saved BLE identifier, nickname of a saved radio, or radio name. Empty
+    /// (left out) or `default` means the radio saved as the default.
     pub device: String,
     pub callsign: String,
     pub ssid: u8,
@@ -1664,7 +1665,8 @@ fn synthesize_ble_peer(
     }))
 }
 
-/// `device` and `callsign` are required. `callsign` may carry its SSID
+/// `callsign` is required. `device` may be left out to use the default radio
+/// saved by a radio picker (resolved when the interface starts). `callsign` may carry its SSID
 /// (`VA3XYZ-7`), or set `ssid`; the default is 0. `destination` defaults to
 /// `APZRNS`, the destination `AX25KISSInterface` uses.
 #[cfg(feature = "ble")]
@@ -1687,7 +1689,11 @@ fn synthesize_benshi_kiss(
                 field: field.to_string(),
             })
     };
-    let device = required("device")?.to_string();
+    let device = section
+        .get("device")
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
     let (callsign, call_ssid) = rns_interface::ax25kiss::parse_callsign_ssid(required("callsign")?)
         .map_err(|e| invalid("callsign", e))?;
     let ssid = match section.get("ssid") {
@@ -2479,8 +2485,15 @@ mod tests {
                 "{key}={value}"
             );
         }
+        // No device: the saved default radio, looked up when it starts.
+        let mut unset = section.clone();
+        unset.set("device", "");
+        let InterfaceConfig::BenshiKISS(c) = synthesize_interface("Radio", &unset).unwrap() else {
+            panic!("wrong variant");
+        };
+        assert_eq!(c.device, "");
         let mut missing = section.clone();
-        missing.set("device", "");
+        missing.set("callsign", "");
         assert!(synthesize_interface("Radio", &missing).is_err());
     }
 

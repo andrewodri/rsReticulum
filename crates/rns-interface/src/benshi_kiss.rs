@@ -23,6 +23,7 @@ use crate::traits::InterfaceMode;
 
 #[cfg(feature = "ble")]
 pub mod link;
+pub mod radios;
 
 /// Same ceiling as `AX25KISSInterface`.
 pub const HW_MTU: u16 = crate::ax25kiss::HW_MTU;
@@ -167,6 +168,13 @@ pub enum BenshiFault {
     TxNotConfirmed,
     /// Several frames in a row were not transmitted while reception works.
     TransmitStuck,
+    /// The radio refused an encrypted write: this host and the radio no
+    /// longer share a pairing (the radio was reset or paired elsewhere and
+    /// dropped this host's key, or the host forgot the radio).
+    PairingOutOfDate,
+    /// The pairing was out of date and the interface removed it; the next
+    /// connection pairs again.
+    Repairing,
 }
 
 impl std::fmt::Display for BenshiFault {
@@ -195,8 +203,34 @@ impl std::fmt::Display for BenshiFault {
             ),
             Self::WriteFailed(e) => write!(f, "write to the radio failed ({e})"),
             Self::TxNotConfirmed => write!(f, "the radio accepted a frame but did not transmit it"),
+            Self::Repairing => write!(
+                f,
+                "the radio's pairing with this device was out of date; removed it, and pairing again (accept a pairing prompt if one appears)"
+            ),
+            Self::PairingOutOfDate => write!(
+                f,
+                "the radio's pairing with this device is out of date (the radio was reset or paired with another device); {}",
+                PAIRING_FIX
+            ),
         }
     }
+}
+
+/// What the user does about [`BenshiFault::PairingOutOfDate`] when the
+/// interface can't remove the pairing itself (it can only on Linux).
+pub const PAIRING_FIX: &str = "forget the radio in this device's Bluetooth settings, turn the radio off and on, and connect again to pair (accept the pairing prompt)";
+
+/// Whether a Bluetooth error says the radio wants an encrypted (paired) link
+/// that this host could not provide. On a radio that was paired before, the
+/// two sides no longer share a pairing key. Covers CoreBluetooth ("Encryption
+/// is insufficient."), BlueZ ("ATT error: 0x0f") and Android
+/// (`GATT_INSUFFICIENT_ENCRYPTION`) wordings, for encryption and
+/// authentication.
+pub fn is_pairing_error(error: &str) -> bool {
+    let e = error.to_lowercase();
+    (e.contains("insufficient") && (e.contains("encryption") || e.contains("authentication")))
+        || e.contains("att error: 0x0f")
+        || e.contains("att error: 0x05")
 }
 
 /// Whether a radio matches the configured `device`: by identifier or address
@@ -518,6 +552,26 @@ impl TxGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_errors_are_recognised() {
+        for e in [
+            "register status events: Runtime Error: Encryption is insufficient.",
+            "Authentication is insufficient.",
+            "org.bluez.Error.Failed: Operation failed with ATT error: 0x0f",
+            "Operation failed with ATT error: 0x05",
+            "GATT_INSUFFICIENT_ENCRYPTION",
+        ] {
+            assert!(is_pairing_error(e), "{e}");
+        }
+        for e in [
+            "connect timed out",
+            "Insufficient resources",
+            "Device not connected",
+        ] {
+            assert!(!is_pairing_error(e), "{e}");
+        }
+    }
     use crate::ax25kiss::build_ax25_header;
 
     fn cfg() -> BenshiKISSConfig {

@@ -290,8 +290,9 @@ disconnect the radio's phone app before starting.
 [[Benshi Radio]]
   type = BenshiKISSInterface
   enabled = yes
-  # A saved BLE identifier, or the radio's name.
-  device = RT-660
+  # Leave out (or "default") for the radio picked with `rnbenshi-rs pick`,
+  # or give a saved radio's nickname, a BLE identifier, or the radio's name.
+  # device = RT-660
   callsign = VA3XYZ-7
   # Optional, with their defaults:
   # destination = APZRNS
@@ -317,9 +318,23 @@ holds frames while the channel is busy, and logs a warning when the radio accept
 transmit it within `tx_confirm_timeout`. After three in a row it reports that the radio has stopped
 transmitting. An RT-660 gets into this state after being sent an oversized frame: it keeps receiving, but
 only turning it off and on at the radio clears it (reconnecting, a KISS flush or a Bluetooth power
-command does not). The interface stays connected and receiving meanwhile. Lost links are retried with
-a backoff from 2 to 60 seconds. `rnbenshi-rs radios` (built with `--features ble`) lists nearby radios and
-their identifiers.
+command does not). The interface stays connected and receiving meanwhile. If the radio refuses the
+encrypted status link because the radio and computer no longer share a pairing (the radio was reset or
+paired with another device), the interface says so. On Linux it removes the old pairing and pairs again
+on the next connection. macOS and iOS give apps no way to remove a pairing, so there it asks you to
+forget the radio in Bluetooth settings, and keeps carrying packets without radio status meanwhile. Lost links are retried with
+a backoff from 2 to 60 seconds.
+
+To choose the radio, run `rnbenshi-rs pick` (built with `--features ble`; add `--config` for a config
+directory other than the default). It scans for radios with the BLE KISS service and lists each one's
+name, identifier, nickname, signal and whether it has the Benshi command service. Picking one connects to
+it once to check it (accept the pairing prompt if one appears), then asks for a nickname and whether to
+make it the default. A radio paired with this computer may not show up in a scan (it then advertises only
+to this computer), so saved radios are always listed and checked when picked. Radios are saved in `storage/benshi_radios.json`, and an interface with no `device`
+connects to the default from then on. `--radio-control` lists only radios with the command service and
+turns radio control on for the one picked (a setting for frequency and radio control, which is not
+implemented yet). `rnbenshi-rs saved` lists saved radios and `rnbenshi-rs forget <nickname or id>`
+removes one; the other `rnbenshi-rs` commands also accept a nickname or `default` as the device.
 
 ## Established Link Routing
 
