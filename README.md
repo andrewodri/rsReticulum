@@ -299,7 +299,7 @@ disconnect the radio's phone app before starting.
   # clear_channel_timeout = 30
   # tx_confirm_timeout = 10
   # max_frame_size = 272
-  # frame_gap = 1
+  # frame_gap = 0.25
 ```
 
 The RT-660 silently drops AX.25 frames longer than about 300 bytes, which is less than a full Reticulum

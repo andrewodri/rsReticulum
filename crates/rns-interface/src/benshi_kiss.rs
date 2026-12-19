@@ -38,7 +38,7 @@ pub const DEFAULT_MAX_FRAME: usize = 272;
 pub const MAX_MAX_FRAME: usize = 300;
 /// Default quiet time between frames, so the receiving radio's modem
 /// recovers before the next one (Benshi TNCs lose frames sent back to back).
-pub const DEFAULT_FRAME_GAP: Duration = Duration::from_secs(1);
+pub const DEFAULT_FRAME_GAP: Duration = Duration::from_millis(250);
 /// Smallest `max_frame_size` that leaves room for a segment header and data.
 pub const MIN_MAX_FRAME: usize = 64;
 /// AX.25 v2.2 segmentation-fragment PID.
@@ -521,7 +521,9 @@ mod tests {
     use crate::ax25kiss::build_ax25_header;
 
     fn cfg() -> BenshiKISSConfig {
-        BenshiKISSConfig::new("benshi", "RT-660", "va3xyz", 0)
+        let mut c = BenshiKISSConfig::new("benshi", "RT-660", "va3xyz", 0);
+        c.frame_gap = Duration::from_secs(1);
+        c
     }
 
     fn st(in_tx: bool, in_rx: bool) -> HtStatus {

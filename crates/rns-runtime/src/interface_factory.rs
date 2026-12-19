@@ -1743,7 +1743,7 @@ fn synthesize_benshi_kiss(
         destination_ssid,
         mode,
         max_frame_size,
-        frame_gap: seconds("frame_gap", 1.0)?,
+        frame_gap: seconds("frame_gap", 0.25)?,
         wait_for_clear_channel: parse_bool_strict(name, "wait_for_clear_channel", section, true)?,
         clear_channel_timeout: seconds("clear_channel_timeout", 30.0)?,
         tx_confirm_timeout: seconds("tx_confirm_timeout", 10.0)?,
@@ -2447,7 +2447,7 @@ mod tests {
         assert_eq!(c.tx_confirm_timeout.as_secs(), 10);
         assert_eq!(c.clear_channel_timeout.as_secs(), 30);
         assert_eq!(c.max_frame_size, 272);
-        assert_eq!(c.frame_gap.as_secs(), 1);
+        assert_eq!(c.frame_gap.as_millis(), 250);
 
         section.set("ssid", "3");
         section.set("max_frame_size", "256");
