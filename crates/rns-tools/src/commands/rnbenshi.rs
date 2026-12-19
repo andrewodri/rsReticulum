@@ -1069,7 +1069,7 @@ fn print_rows(rows: &[PickerEntry]) {
             status.push("saved");
         }
         if !r.in_range {
-            status.push("not in range");
+            status.push("not seen in scan");
         } else if r.connected_to_os {
             status.push("connected to this computer");
         }
@@ -1138,27 +1138,33 @@ async fn pick_cmd(
         .get(&row.id)
         .cloned()
         .unwrap_or_else(|| SavedRadio::new(&row.id));
-    if row.in_range {
-        println!(
-            "Connecting to {} to check it (accept the pairing prompt if one appears)…",
-            row.name.as_deref().unwrap_or(&row.id)
-        );
-        let check = rns_interface::benshi_kiss::link::check_benshi_radio(&row.id, scan).await?;
-        if !check.kiss_service {
-            return Err("this radio has no BLE KISS service, so Reticulum can't use it".into());
+    // A paired radio often isn't seen by a scan (it advertises only to the
+    // host it is paired with), but can still be connected to by identifier,
+    // so saved radios are checked too.
+    println!(
+        "Connecting to {} to check it (accept the pairing prompt if one appears)…",
+        row.name.as_deref().unwrap_or(&row.id)
+    );
+    match rns_interface::benshi_kiss::link::check_benshi_radio(&row.id, scan).await {
+        Ok(check) => {
+            if !check.kiss_service {
+                return Err("this radio has no BLE KISS service, so Reticulum can't use it".into());
+            }
+            if require_command && !check.command_service {
+                return Err(
+                    "this radio has no Benshi command service, so radio control can't be turned on"
+                        .into(),
+                );
+            }
+            if check.name.is_some() {
+                radio.name = check.name;
+            }
+            radio.command_service = Some(check.command_service);
         }
-        if require_command && !check.command_service {
-            return Err(
-                "this radio has no Benshi command service, so radio control can't be turned on"
-                    .into(),
-            );
+        Err(e) if !row.in_range => {
+            println!("Couldn't reach it ({e}); you can still change its nickname and default.");
         }
-        if check.name.is_some() {
-            radio.name = check.name;
-        }
-        radio.command_service = Some(check.command_service);
-    } else {
-        println!("This radio is not in range; you can still change its nickname and default.");
+        Err(e) => return Err(e),
     }
     if let Some(on) = radio_control {
         radio.radio_control = on;

@@ -261,7 +261,8 @@ pub struct PickerEntry {
     pub name: Option<String>,
     pub nickname: Option<String>,
     pub rssi: Option<i16>,
-    /// Found by this scan (advertising or connected to this host).
+    /// Found by this scan (advertising or connected to this host). A saved
+    /// radio paired with this host may be reachable even when this is false.
     pub in_range: bool,
     pub connected_to_os: bool,
     /// Benshi command service: `Some(true)` offered, `Some(false)` checked
@@ -273,8 +274,9 @@ pub struct PickerEntry {
 }
 
 /// Rows for a radio picker: radios from a scan that offer the BLE KISS
-/// service, merged with saved radios (saved ones not found are listed as out
-/// of range). With `require_command`, radios known to lack the Benshi command
+/// service, merged with saved radios (saved ones not found are listed as
+/// not seen; a paired radio often advertises only to its host, so it may
+/// still be reachable). With `require_command`, radios known to lack the Benshi command
 /// service are left out; ones not known yet stay, to be checked when picked.
 /// The default comes first, then other saved radios, then the rest by signal.
 pub fn picker_entries(

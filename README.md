@@ -329,7 +329,8 @@ To choose the radio, run `rnbenshi-rs pick` (built with `--features ble`; add `-
 directory other than the default). It scans for radios with the BLE KISS service and lists each one's
 name, identifier, nickname, signal and whether it has the Benshi command service. Picking one connects to
 it once to check it (accept the pairing prompt if one appears), then asks for a nickname and whether to
-make it the default. Radios are saved in `storage/benshi_radios.json`, and an interface with no `device`
+make it the default. A radio paired with this computer may not show up in a scan (it then advertises only
+to this computer), so saved radios are always listed and checked when picked. Radios are saved in `storage/benshi_radios.json`, and an interface with no `device`
 connects to the default from then on. `--radio-control` lists only radios with the command service and
 turns radio control on for the one picked (a setting for frequency and radio control, which is not
 implemented yet). `rnbenshi-rs saved` lists saved radios and `rnbenshi-rs forget <nickname or id>`
