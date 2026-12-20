@@ -10719,6 +10719,81 @@ impl Drop for BlePeerSessionGuard {
     }
 }
 
+/// The interface's config for a `BenshiKISSInterface` section, with its
+/// `device` resolved against the saved radios in `storage_dir`.
+#[cfg(feature = "ble")]
+fn benshi_kiss_driver_config(
+    c: &interface_factory::BenshiKISSInterfaceConfig,
+    storage_dir: &Path,
+) -> Result<rns_interface::benshi_kiss::BenshiKISSConfig, String> {
+    let device = rns_interface::benshi_kiss::radios::resolve_device_in(storage_dir, &c.device)
+        .map_err(|e| format!("BenshiKISS: {e}"))?;
+    if device != c.device.trim() {
+        tracing::info!(
+            "BenshiKISSInterface[{}]: using saved radio {device}",
+            c.name
+        );
+    }
+    let mut config =
+        rns_interface::benshi_kiss::BenshiKISSConfig::new(&c.name, &device, &c.callsign, c.ssid);
+    config.dst_call = c.destination.clone();
+    config.dst_ssid = c.destination_ssid;
+    config.mode = c.mode;
+    config.wait_for_clear_channel = c.wait_for_clear_channel;
+    config.clear_channel_timeout = c.clear_channel_timeout;
+    config.tx_confirm_timeout = c.tx_confirm_timeout;
+    config.max_frame = c.max_frame_size;
+    config.frame_gap = c.frame_gap;
+    Ok(config)
+}
+
+/// A `BenshiKISSInterface` started at runtime: its interface id and the
+/// radio link's state (searching, connecting, online, faults).
+#[cfg(feature = "ble")]
+pub struct RuntimeBenshiInterface {
+    pub id: u64,
+    pub state: watch::Receiver<rns_interface::benshi_kiss::BenshiLinkState>,
+}
+
+/// Start a `BenshiKISSInterface` at runtime from its config section's
+/// settings (see [`interface_factory::synthesize_interface`]). `device` is
+/// resolved against the saved radios in this instance's storage, so empty or
+/// `default` uses the default radio and a nickname names a saved one.
+/// Stop it with [`teardown_interface`].
+#[cfg(feature = "ble")]
+pub async fn spawn_benshi_kiss_runtime(
+    handle: &ReticulumHandle,
+    config: &interface_factory::BenshiKISSInterfaceConfig,
+) -> Result<RuntimeBenshiInterface, String> {
+    let storage_dir = StoragePaths::from_config_dir(&handle.config_dir).storage_dir;
+    let driver_config = benshi_kiss_driver_config(config, &storage_dir)?;
+    let spawn_permit = ensure_runtime_interface_admission(handle)?;
+    let id = handle
+        .id_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let spawned = rns_interface::benshi_kiss::link::spawn_benshi_kiss_interface(
+        driver_config,
+        id,
+        handle.transport_tx.clone(),
+    )
+    .await
+    .map_err(|e| format!("BenshiKISS spawn failed: {e}"))?;
+    register_interface_handle_with_spawn_permit(
+        &handle.transport_tx,
+        spawned.interface,
+        &handle.interface_controls,
+        &handle.interface_registry,
+        spawn_permit,
+    )
+    .await
+    .map_err(|error| format!("BenshiKISS registration failed: {error}"))?;
+    tracing::info!(name = %config.name, id, "runtime BenshiKISSInterface spawned");
+    Ok(RuntimeBenshiInterface {
+        id,
+        state: spawned.state,
+    })
+}
+
 #[cfg(feature = "ble")]
 pub fn teardown_ble_peer_events() {
     rns_interface::ble_peer::clear_event_dispatcher();
@@ -11481,29 +11556,7 @@ async fn spawn_configured_interface_driver(
         }
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BenshiKISS(c) => {
-            let device =
-                rns_interface::benshi_kiss::radios::resolve_device_in(storage_dir, &c.device)
-                    .map_err(|e| format!("BenshiKISS: {e}"))?;
-            if device != c.device.trim() {
-                tracing::info!(
-                    "BenshiKISSInterface[{}]: using saved radio {device}",
-                    c.name
-                );
-            }
-            let mut config = rns_interface::benshi_kiss::BenshiKISSConfig::new(
-                &c.name,
-                &device,
-                &c.callsign,
-                c.ssid,
-            );
-            config.dst_call = c.destination.clone();
-            config.dst_ssid = c.destination_ssid;
-            config.mode = c.mode;
-            config.wait_for_clear_channel = c.wait_for_clear_channel;
-            config.clear_channel_timeout = c.clear_channel_timeout;
-            config.tx_confirm_timeout = c.tx_confirm_timeout;
-            config.max_frame = c.max_frame_size;
-            config.frame_gap = c.frame_gap;
+            let config = benshi_kiss_driver_config(c, storage_dir)?;
             rns_interface::benshi_kiss::link::spawn_benshi_kiss_interface(config, id, transport_tx)
                 .await
                 .map(|spawned| vec![spawned.interface.into()])
