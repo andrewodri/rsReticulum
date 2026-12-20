@@ -113,6 +113,48 @@ pub async fn scan_benshi_radios(timeout: Duration) -> Result<Vec<BenshiRadio>, S
     Ok(found)
 }
 
+/// The latest state of every running `BenshiKISSInterface` in this process,
+/// by interface name, whoever started it (config file or app).
+static LINK_STATES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, BenshiLinkState>>,
+> = std::sync::OnceLock::new();
+
+fn link_state_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, BenshiLinkState>>
+{
+    LINK_STATES.get_or_init(Default::default)
+}
+
+fn publish_link_state(name: &str, state: &BenshiLinkState) {
+    let mut map = link_state_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(state, BenshiLinkState::Stopped) {
+        map.remove(name);
+    } else {
+        map.insert(name.to_string(), state.clone());
+    }
+}
+
+/// The latest state of each running `BenshiKISSInterface` in this process,
+/// by interface name, sorted by name. A stopped interface is left out.
+pub fn link_states() -> Vec<(String, BenshiLinkState)> {
+    let map = link_state_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut states: Vec<_> = map.iter().map(|(n, s)| (n.clone(), s.clone())).collect();
+    states.sort_by(|a, b| a.0.cmp(&b.0));
+    states
+}
+
+/// The latest state of the running `BenshiKISSInterface` called `name`.
+pub fn link_state(name: &str) -> Option<BenshiLinkState> {
+    link_state_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(name)
+        .cloned()
+}
+
 /// What [`check_benshi_radio`] learned by connecting to a radio.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RadioCheck {
@@ -535,6 +577,7 @@ impl Worker {
             ),
             BenshiLinkState::Stopped => tracing::info!("BenshiKISSInterface[{name}]: stopped"),
         }
+        publish_link_state(name, &s);
         self.state.send_replace(s);
     }
 
@@ -820,5 +863,23 @@ impl Worker {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_states_track_each_interface_until_it_stops() {
+        publish_link_state("Test radio A", &BenshiLinkState::Connecting);
+        publish_link_state("Test radio A", &BenshiLinkState::TransmitStuck);
+        assert_eq!(
+            link_state("Test radio A"),
+            Some(BenshiLinkState::TransmitStuck)
+        );
+        assert!(link_states().iter().any(|(n, _)| n == "Test radio A"));
+        publish_link_state("Test radio A", &BenshiLinkState::Stopped);
+        assert_eq!(link_state("Test radio A"), None);
     }
 }
