@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -33,6 +35,7 @@ use rns_transport::messages::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::link_session_events::SessionEvents;
 use crate::resource_source::{
     PreparedResourceSegment, PreparedResourceSource, ResourceOptions, ResourceSource,
     ResourceSourceError,
@@ -174,6 +177,67 @@ pub enum PacketAdmission {
     Dropped,
 }
 
+/// How a Link packet's receipt concluded, as Python's `PacketReceipt` status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketDeliveryOutcome {
+    /// A valid proof arrived; `rtt` is the receipt's `get_rtt()`.
+    Delivered { rtt: Duration },
+    /// No proof within the receipt's timeout (`PacketReceipt.FAILED`).
+    TimedOut,
+    /// Dropped past `Transport.MAX_RECEIPTS` (`PacketReceipt.CULLED`).
+    Culled,
+}
+
+/// Python's `PacketReceipt` for one Link packet. It concludes `Delivered` on
+/// a valid proof, or `TimedOut` at the first once-a-second check after the
+/// Link's proof timeout (`rtt` times the traffic timeout factor), as
+/// `Transport.jobs` checks receipts. Dropping it changes nothing on the Link.
+#[derive(Debug)]
+pub struct PacketDeliveryReceipt {
+    link_id: [u8; 16],
+    packet_hash: [u8; 32],
+    deadline: Option<Instant>,
+    conclusion_rx: oneshot::Receiver<PacketDeliveryOutcome>,
+}
+
+impl PacketDeliveryReceipt {
+    pub(crate) fn new(
+        link_id: [u8; 16],
+        packet_hash: [u8; 32],
+        deadline: Option<Instant>,
+        conclusion_rx: oneshot::Receiver<PacketDeliveryOutcome>,
+    ) -> Self {
+        Self {
+            link_id,
+            packet_hash,
+            deadline,
+            conclusion_rx,
+        }
+    }
+
+    pub fn link_id(&self) -> [u8; 16] {
+        self.link_id
+    }
+
+    pub fn packet_hash(&self) -> [u8; 32] {
+        self.packet_hash
+    }
+
+    /// Wait for the conclusion. A receipt whose Link has ended can no longer
+    /// be proved; it times out at its deadline, as a Python receipt does.
+    pub async fn concluded(self) -> PacketDeliveryOutcome {
+        match self.conclusion_rx.await {
+            Ok(conclusion) => conclusion,
+            Err(_) => {
+                if let Some(deadline) = self.deadline {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+                PacketDeliveryOutcome::TimedOut
+            }
+        }
+    }
+}
+
 /// Python `Transport.MAX_RECEIPTS`.
 const MAX_PENDING_PROOFS: usize = 1024;
 
@@ -186,17 +250,37 @@ const RECEIPT_CULL_INTERVAL: Duration = Duration::from_secs(1);
 /// first cull after the Link's proof timeout (`Packet.py`
 /// `PacketReceipt.timeout`, culled by `Transport.jobs` once a second). A proof
 /// for a forgotten packet is ignored, as Python ignores a culled receipt's.
+/// A tracked packet's receipt learns which of these happened.
 #[derive(Default)]
 pub(crate) struct PendingProofs {
-    sent_at: HashMap<[u8; 32], (Instant, Duration)>,
+    sent_at: HashMap<[u8; 32], PendingProof>,
     order: VecDeque<[u8; 32]>,
     last_culled: Option<Instant>,
+}
+
+struct PendingProof {
+    sent: Instant,
+    timeout: Duration,
+    conclusion: Option<oneshot::Sender<PacketDeliveryOutcome>>,
+}
+
+impl PendingProof {
+    fn conclude(self, conclusion: PacketDeliveryOutcome) {
+        if let Some(tx) = self.conclusion {
+            let _ = tx.send(conclusion);
+        }
+    }
 }
 
 impl PendingProofs {
     pub(crate) fn insert(&mut self, packet_hash: [u8; 32], now: Instant, timeout: Duration) {
         self.cull(now);
-        if self.sent_at.insert(packet_hash, (now, timeout)).is_none() {
+        let pending = PendingProof {
+            sent: now,
+            timeout,
+            conclusion: None,
+        };
+        if self.sent_at.insert(packet_hash, pending).is_none() {
             self.order.push_back(packet_hash);
         }
         while self.sent_at.len() > MAX_PENDING_PROOFS {
@@ -209,10 +293,31 @@ impl PendingProofs {
         }
     }
 
+    /// Report a pending packet's conclusion; returns its timeout deadline.
+    pub(crate) fn track(
+        &mut self,
+        packet_hash: &[u8; 32],
+        conclusion: oneshot::Sender<PacketDeliveryOutcome>,
+    ) -> Option<Instant> {
+        let pending = self.sent_at.get_mut(packet_hash)?;
+        pending.conclusion = Some(conclusion);
+        pending.sent.checked_add(pending.timeout)
+    }
+
     /// A proof arrived: true when its packet is still pending.
     pub(crate) fn remove(&mut self, packet_hash: &[u8; 32], now: Instant) -> bool {
         self.cull(now);
-        self.sent_at.remove(packet_hash).is_some()
+        let Some(pending) = self.sent_at.remove(packet_hash) else {
+            return false;
+        };
+        let rtt = now.saturating_duration_since(pending.sent);
+        pending.conclude(PacketDeliveryOutcome::Delivered { rtt });
+        true
+    }
+
+    /// The periodic receipt check, so timeouts conclude without traffic.
+    pub(crate) fn poll(&mut self, now: Instant) {
+        self.cull(now);
     }
 
     fn cull(&mut self, now: Instant) {
@@ -226,24 +331,26 @@ impl PendingProofs {
         self.expire(now);
     }
 
+    /// Every receipt against its own timeout, as `Transport.jobs` checks them:
+    /// one table can hold receipts of Links with different timeouts.
     fn expire(&mut self, now: Instant) {
-        while let Some(hash) = self.order.front() {
-            match self.sent_at.get(hash) {
-                None => {
-                    self.order.pop_front();
+        let sent_at = &mut self.sent_at;
+        self.order.retain(|hash| match sent_at.get(hash) {
+            None => false,
+            Some(pending) if now.saturating_duration_since(pending.sent) > pending.timeout => {
+                if let Some(pending) = sent_at.remove(hash) {
+                    pending.conclude(PacketDeliveryOutcome::TimedOut);
                 }
-                Some(&(sent, timeout)) if now.saturating_duration_since(sent) > timeout => {
-                    self.sent_at.remove(hash);
-                    self.order.pop_front();
-                }
-                Some(_) => break,
+                false
             }
-        }
+            Some(_) => true,
+        });
     }
 
     fn cull_oldest(&mut self) {
         while let Some(hash) = self.order.pop_front() {
-            if self.sent_at.remove(&hash).is_some() {
+            if let Some(pending) = self.sent_at.remove(&hash) {
+                pending.conclude(PacketDeliveryOutcome::Culled);
                 return;
             }
         }
@@ -325,6 +432,8 @@ pub struct LinkSessionResourceReceipt {
     pub last_segment_hash: [u8; 32],
     pub data_size: usize,
     pub total_segments: usize,
+    /// Python `get_transfer_size`: bytes sent on the wire, summed over segments.
+    pub transfer_size: usize,
 }
 
 /// App-facing lifecycle handle for an outbound Link Resource.
@@ -686,6 +795,10 @@ enum LinkSessionCommand {
         payload: Vec<u8>,
         result_tx: oneshot::Sender<Result<PacketAdmission, LinkSessionError>>,
     },
+    SendPacketWithReceipt {
+        payload: Vec<u8>,
+        result_tx: oneshot::Sender<Result<PacketDeliveryReceipt, LinkSessionError>>,
+    },
     Request {
         path: String,
         data: rmpv::Value,
@@ -699,6 +812,14 @@ enum LinkSessionCommand {
     RequestResourceReceived {
         request_id: [u8; 16],
         result: Result<LinkSessionReceivedResource, LinkSessionResourceError>,
+    },
+    NoDataFor {
+        result_tx: oneshot::Sender<Duration>,
+    },
+    Identify {
+        public_key: [u8; 64],
+        signature: [u8; 64],
+        result_tx: oneshot::Sender<Result<(), LinkSessionError>>,
     },
     Channel(LinkSessionChannelCommand),
     Resource(LinkSessionResourceCommand),
@@ -868,6 +989,8 @@ struct SessionOutboundResource {
     data_size: usize,
     completed_bytes: usize,
     segment_data_size: usize,
+    /// Wire bytes of the segments proved so far.
+    transfer_size: usize,
     reported_bytes: usize,
     reported_progress: f64,
     lifecycle_started: bool,
@@ -925,7 +1048,7 @@ struct InboundResourceLifecycle {
 }
 
 struct InboundResourceSinks<'a> {
-    event_tx: &'a mpsc::Sender<LinkSessionEvent>,
+    event_tx: &'a SessionEvents,
     command_tx: &'a mpsc::Sender<LinkSessionCommand>,
     offer_tx: &'a mpsc::Sender<LinkSessionResourceOffer>,
 }
@@ -933,7 +1056,7 @@ struct InboundResourceSinks<'a> {
 struct SessionActorChannels {
     transport_tx: mpsc::Sender<TransportMessage>,
     command_tx: mpsc::Sender<LinkSessionCommand>,
-    event_tx: mpsc::Sender<LinkSessionEvent>,
+    event_tx: SessionEvents,
     resource_offer_tx: mpsc::Sender<LinkSessionResourceOffer>,
     phy_stats_tx: watch::Sender<LinkPhyStats>,
 }
@@ -951,7 +1074,7 @@ struct SessionRequestContext<'a> {
     attached_interface: InterfaceId,
     link: &'a mut Link,
     resources: &'a mut SessionResources,
-    event_tx: &'a mpsc::Sender<LinkSessionEvent>,
+    event_tx: &'a SessionEvents,
     command_tx: &'a mpsc::Sender<LinkSessionCommand>,
 }
 
@@ -1168,11 +1291,20 @@ pub struct LinkSessionHandle {
     link_id: [u8; 16],
     mdu: usize,
     rtt: f64,
+    establishment_rate: Option<f64>,
     command_tx: mpsc::Sender<LinkSessionCommand>,
     phy_stats_rx: watch::Receiver<LinkPhyStats>,
+    inbound_dropped: Arc<AtomicU64>,
 }
 
 impl LinkSessionHandle {
+    /// Python `Link.inbound_dropped`: packets lost because events were not read
+    /// fast enough (the oldest goes once 2048 wait).
+    pub fn inbound_dropped(&self) -> u64 {
+        self.inbound_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn link_id(&self) -> [u8; 16] {
         self.link_id
     }
@@ -1184,6 +1316,12 @@ impl LinkSessionHandle {
     /// Round-trip time in seconds measured when the link proof arrived.
     pub fn rtt(&self) -> f64 {
         self.rtt
+    }
+
+    /// Python `Link.get_establishment_rate`: the handshake's data rate in bits
+    /// per second, `None` when the RTT was too short to measure.
+    pub fn establishment_rate(&self) -> Option<f64> {
+        self.establishment_rate
     }
 
     /// Latest physical-layer measurements observed for this Link.
@@ -1247,6 +1385,28 @@ impl LinkSessionHandle {
         let (result_tx, result_rx) = oneshot::channel();
         self.command_tx
             .send(LinkSessionCommand::SendPacketWithoutReceipt { payload, result_tx })
+            .await
+            .map_err(|_| LinkSessionError::SessionClosed)?;
+        result_rx
+            .await
+            .map_err(|_| LinkSessionError::SessionClosed)?
+    }
+
+    /// Python's `Packet(link, data).send()` and its receipt: send one packet
+    /// within the Link MDU and learn whether its proof arrived in time.
+    pub async fn send_packet_with_receipt(
+        &self,
+        payload: Vec<u8>,
+    ) -> Result<PacketDeliveryReceipt, LinkSessionError> {
+        if payload.len() > self.mdu {
+            return Err(LinkSessionError::PayloadTooLarge {
+                actual: payload.len(),
+                max: self.mdu,
+            });
+        }
+        let (result_tx, result_rx) = oneshot::channel();
+        self.command_tx
+            .send(LinkSessionCommand::SendPacketWithReceipt { payload, result_tx })
             .await
             .map_err(|_| LinkSessionError::SessionClosed)?;
         result_rx
@@ -1365,6 +1525,42 @@ impl LinkSessionHandle {
         options: ResourceOptions,
     ) -> Result<LinkSessionResourceHandle, LinkSessionResourceError> {
         self.send_resource(Cursor::new(data), options).await
+    }
+
+    /// Python `Link.identify`: reveal `identity` to the responder, signed
+    /// over the Link id. Python identifies only on an ACTIVE initiator Link;
+    /// another state is [`LinkSessionError::LinkNotActive`].
+    pub async fn identify(&self, identity: &Identity) -> Result<(), LinkSessionError> {
+        let public_key = identity.get_public_key();
+        let mut signed = Vec::with_capacity(self.link_id.len() + public_key.len());
+        signed.extend_from_slice(&self.link_id);
+        signed.extend_from_slice(&public_key);
+        let signature = identity
+            .sign(&signed)
+            .ok_or(LinkSessionError::IdentificationUnavailable)?;
+        let (result_tx, result_rx) = oneshot::channel();
+        self.command_tx
+            .send(LinkSessionCommand::Identify {
+                public_key,
+                signature,
+                result_tx,
+            })
+            .await
+            .map_err(|_| LinkSessionError::SessionClosed)?;
+        result_rx
+            .await
+            .map_err(|_| LinkSessionError::SessionClosed)?
+    }
+
+    /// Python `Link.no_data_for`: time since payload data last crossed the
+    /// Link in either direction; keepalives do not count.
+    pub async fn no_data_for(&self) -> Result<Duration, LinkSessionError> {
+        let (result_tx, result_rx) = oneshot::channel();
+        self.command_tx
+            .send(LinkSessionCommand::NoDataFor { result_tx })
+            .await
+            .map_err(|_| LinkSessionError::SessionClosed)?;
+        result_rx.await.map_err(|_| LinkSessionError::SessionClosed)
     }
 
     /// Queue a request to close the session. Return does not wait for teardown,
@@ -1520,32 +1716,65 @@ impl LinkSession {
             tokio::time::sleep(identify_delay).await;
         }
 
+        Self::spawn_actor(
+            transport_tx,
+            link,
+            EstablishedEndpoint {
+                attached_interface,
+                interface_owner,
+                delivery_rx,
+                endpoint_lifecycle_rx,
+                registration,
+            },
+            (
+                config.proof_strategy,
+                config.resource_dir,
+                config.inbound_reassembly_limit,
+            ),
+        )
+    }
+
+    /// Start the actor of an established initiator Link bound to its interface.
+    fn spawn_actor(
+        transport_tx: mpsc::Sender<TransportMessage>,
+        link: Link,
+        endpoint: EstablishedEndpoint,
+        (proof_strategy, resource_dir, inbound_reassembly_limit): (
+            ProofStrategy,
+            Option<PathBuf>,
+            Option<usize>,
+        ),
+    ) -> Result<Self, LinkSessionError> {
+        let link_id = link.link_id;
         let channel_keys = link.session_keys().ok_or(LinkSessionError::LinkCrypto)?;
         let channel =
             LinkChannel::new_encrypted_with_mdu(link_id, link.rtt_secs(), link.mdu, channel_keys);
         let (command_tx, command_rx) = mpsc::channel(COMMAND_BUFFER);
         let (event_tx, events) = mpsc::channel(EVENT_BUFFER);
+        let event_tx = SessionEvents::spawn(event_tx);
         let (resource_offer_tx, resource_offers) = mpsc::channel(MAX_PENDING_RESOURCE_OFFERS);
         let (phy_stats_tx, phy_stats_rx) = watch::channel(link.phy_stats_snapshot());
         let handle = LinkSessionHandle {
             link_id,
             mdu: link.mdu,
             rtt: link.rtt_secs(),
+            establishment_rate: link.get_establishment_rate(),
             command_tx: command_tx.clone(),
             phy_stats_rx,
+            inbound_dropped: event_tx.dropped(),
         };
         tokio::spawn(run_session_actor(
             (
                 link,
                 channel,
-                config.proof_strategy,
-                config.resource_dir,
-                config.inbound_reassembly_limit,
+                proof_strategy,
+                resource_dir,
+                inbound_reassembly_limit,
             ),
-            attached_interface,
-            interface_owner,
-            delivery_rx,
-            endpoint_lifecycle_rx,
+            endpoint.attached_interface,
+            endpoint.interface_owner,
+            endpoint.delivery_rx,
+            endpoint.endpoint_lifecycle_rx,
             command_rx,
             SessionActorChannels {
                 transport_tx,
@@ -1554,7 +1783,7 @@ impl LinkSession {
                 resource_offer_tx,
                 phy_stats_tx,
             },
-            registration,
+            endpoint.registration,
         ));
 
         Ok(Self {
@@ -1563,6 +1792,15 @@ impl LinkSession {
             resource_offers,
         })
     }
+}
+
+struct EstablishedEndpoint {
+    attached_interface: InterfaceId,
+    interface_owner: Option<rns_transport::messages::InterfaceOwnerId>,
+    delivery_rx: mpsc::Receiver<DestinationEvent>,
+    endpoint_lifecycle_rx:
+        mpsc::UnboundedReceiver<rns_transport::messages::LinkEndpointLifecycleEvent>,
+    registration: crate::link_endpoint::LinkEndpointCleanupGuard,
 }
 
 /// Resolve destination identity metadata, requesting a path if needed, then
@@ -1689,6 +1927,24 @@ async fn run_session_actor(
                             break LinkSessionCloseReason::TransportUnavailable;
                         }
                     }
+                    Some(LinkSessionCommand::SendPacketWithReceipt { payload, result_tx }) => {
+                        let result = send_application_packet(
+                            &transport_tx,
+                            attached_interface,
+                            &mut link,
+                            &mut state.packets,
+                            payload,
+                        ).await.map(|receipt| {
+                            let (conclusion_tx, conclusion_rx) = oneshot::channel();
+                            let deadline = state.packets.track(&receipt.packet_hash, conclusion_tx);
+                            PacketDeliveryReceipt::new(receipt.link_id, receipt.packet_hash, deadline, conclusion_rx)
+                        });
+                        let transport_failed = matches!(result, Err(LinkSessionError::TransportUnavailable));
+                        let _ = result_tx.send(result);
+                        if transport_failed {
+                            break LinkSessionCloseReason::TransportUnavailable;
+                        }
+                    }
                     Some(LinkSessionCommand::SendPacketWithoutReceipt { payload, result_tx }) => {
                         let result = send_unreceipted_packet(&transport_tx, &mut link, payload).await;
                         let transport_failed = matches!(result, Err(LinkSessionError::TransportUnavailable));
@@ -1785,6 +2041,23 @@ async fn run_session_actor(
                             result,
                         );
                     }
+                    Some(LinkSessionCommand::NoDataFor { result_tx }) => {
+                        let _ = result_tx.send(link.no_data_for());
+                    }
+                    Some(LinkSessionCommand::Identify { public_key, signature, result_tx }) => {
+                        let result = send_identify(
+                            &transport_tx,
+                            attached_interface,
+                            &mut link,
+                            &public_key,
+                            signature,
+                        ).await;
+                        let transport_failed = matches!(result, Err(LinkSessionError::TransportUnavailable));
+                        let _ = result_tx.send(result);
+                        if transport_failed {
+                            break LinkSessionCloseReason::TransportUnavailable;
+                        }
+                    }
                     Some(LinkSessionCommand::Channel(command)) => {
                         state.channel_open = true;
                         let transport_failed = handle_channel_command(
@@ -1859,6 +2132,7 @@ async fn run_session_actor(
                 }
             }
             _ = ticker.tick() => {
+                state.packets.poll(Instant::now());
                 state.channel.update_rtt(link.rtt_secs());
                 if let Err(error) = resend_timed_out_channel_messages(
                     &transport_tx,
@@ -2035,7 +2309,7 @@ async fn handle_resource_command(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     command: LinkSessionResourceCommand,
 ) -> bool {
     match command {
@@ -2258,6 +2532,7 @@ impl SessionOutboundResource {
             data_size: segment.data_size,
             completed_bytes: 0,
             segment_data_size: segment.segment_data_size,
+            transfer_size: 0,
             reported_bytes: 0,
             reported_progress: 0.0,
             lifecycle_started: false,
@@ -2288,6 +2563,9 @@ impl SessionOutboundResource {
             .completed_bytes
             .saturating_add(self.segment_data_size)
             .min(self.data_size);
+        self.transfer_size = self
+            .transfer_size
+            .saturating_add(self.transfer.resource.total_size);
         let progress = if self.data_size == 0 {
             1.0
         } else {
@@ -2302,7 +2580,7 @@ async fn begin_outbound_resource(
     attached_interface: InterfaceId,
     link: &mut Link,
     outbound: &mut SessionOutboundResource,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) -> Result<(), LinkSessionResourceError> {
     if !matches!(link.state, LinkState::Active | LinkState::Stale) {
         return Err(LinkSessionResourceError::LinkNotActive);
@@ -2314,8 +2592,14 @@ async fn begin_outbound_resource(
             "resource did not produce an advertisement".into(),
         ));
     }
-    send_resource_action(transport_tx, attached_interface, link, action).await?;
-    link.track_outgoing_resource(outbound.transfer.resource.resource_hash);
+    // Resource.advertise (1.6.2): registered before its advertisement leaves,
+    // so a part request that answers at once finds it.
+    let resource_hash = outbound.transfer.resource.resource_hash;
+    link.track_outgoing_resource(resource_hash);
+    if let Err(error) = send_resource_action(transport_tx, attached_interface, link, action).await {
+        link.untrack_resource(&resource_hash);
+        return Err(error);
+    }
     if !outbound.lifecycle_started {
         outbound.lifecycle_started = true;
         let _ = event_tx.try_send(LinkSessionEvent::ResourceStarted {
@@ -2334,7 +2618,7 @@ async fn activate_next_queued(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) -> bool {
     while resources.outbound.is_none() {
         let Some(mut next) = resources.queued.pop_front() else {
@@ -2364,10 +2648,7 @@ async fn activate_next_queued(
     false
 }
 
-fn report_outbound_progress(
-    outbound: &mut SessionOutboundResource,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
-) {
+fn report_outbound_progress(outbound: &mut SessionOutboundResource, event_tx: &SessionEvents) {
     let transferred = outbound.transferred_bytes();
     let progress = if outbound.data_size == 0 {
         outbound.transfer.progress()
@@ -2380,7 +2661,7 @@ fn report_outbound_progress(
 
 fn publish_outbound_progress(
     outbound: &mut SessionOutboundResource,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     transferred: usize,
     progress: f64,
 ) {
@@ -2400,7 +2681,7 @@ fn publish_outbound_progress(
 
 fn conclude_outbound_resource(
     outbound: SessionOutboundResource,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     result: Result<LinkSessionResourceReceipt, LinkSessionResourceError>,
 ) {
     let succeeded = result.is_ok();
@@ -2416,7 +2697,7 @@ fn conclude_outbound_resource(
 fn fail_outbound_resources(
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) {
     if let Some(outbound) = resources.outbound.take() {
         link.untrack_resource(&outbound.transfer.resource.resource_hash);
@@ -2440,7 +2721,7 @@ async fn poll_outbound_resource(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) -> bool {
     let action = resources
         .outbound
@@ -2613,7 +2894,7 @@ async fn handle_outbound_resource_request(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     packet_hash: [u8; 32],
     encrypted_request: &[u8],
 ) -> bool {
@@ -2672,7 +2953,7 @@ async fn handle_outbound_resource_proof(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     proof: &[u8],
 ) -> bool {
     if proof.len() < 64 {
@@ -2755,6 +3036,7 @@ async fn handle_outbound_resource_proof(
                 last_segment_hash: outbound.transfer.resource.resource_hash,
                 data_size: outbound.data_size,
                 total_segments: outbound.total_segments,
+                transfer_size: outbound.transfer_size,
             };
             conclude_outbound_resource(outbound, event_tx, Ok(receipt));
             activate_next_queued(transport_tx, attached_interface, link, resources, event_tx).await
@@ -2771,7 +3053,7 @@ async fn handle_outbound_resource_rejection(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     encrypted_rejection: &[u8],
 ) -> bool {
     let Ok(rejection) = link.decrypt(encrypted_rejection) else {
@@ -2871,7 +3153,7 @@ async fn accept_inbound_offer(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     segment_hash: [u8; 32],
     lifecycle: InboundResourceLifecycle,
 ) -> Result<(), LinkSessionResourceError> {
@@ -3019,7 +3301,7 @@ fn remove_inbound_segments(
 
 fn conclude_inbound_resource(
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     resource_id: [u8; 32],
     result: Result<LinkSessionReceivedResource, LinkSessionResourceError>,
 ) {
@@ -3047,7 +3329,7 @@ async fn cancel_inbound_resource(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     resource_id: [u8; 32],
 ) -> Result<bool, LinkSessionResourceError> {
     let Some(current_segment) = resources
@@ -3463,7 +3745,7 @@ async fn process_inbound_resource_advertisement(
 
 fn report_inbound_progress(
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     segment_hash: [u8; 32],
 ) {
     let Some(inbound) = resources.inbound.get(&segment_hash) else {
@@ -3500,7 +3782,7 @@ fn report_inbound_progress(
 fn fail_inbound_logical(
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     resource_id: [u8; 32],
     error: LinkSessionResourceError,
 ) {
@@ -3513,7 +3795,7 @@ async fn complete_inbound_segment(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     segment_hash: [u8; 32],
 ) -> bool {
     let Some(mut inbound) = resources.inbound.remove(&segment_hash) else {
@@ -3756,7 +4038,7 @@ async fn handle_inbound_resource_part(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     part: &[u8],
 ) -> bool {
     let segment_hash = resources
@@ -3866,7 +4148,7 @@ async fn handle_inbound_resource_hmu(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     encrypted_hmu: &[u8],
 ) -> bool {
     let Ok(plaintext) = link.decrypt(encrypted_hmu) else {
@@ -3914,7 +4196,7 @@ async fn handle_inbound_resource_cancel(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     encrypted_cancel: &[u8],
 ) {
     let Ok(cancel) = link.decrypt(encrypted_cancel) else {
@@ -3955,7 +4237,7 @@ async fn poll_inbound_resources(
     attached_interface: InterfaceId,
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) -> bool {
     resources
         .rejected_inbound
@@ -4071,7 +4353,7 @@ async fn poll_inbound_resources(
 fn fail_inbound_resources(
     link: &mut Link,
     resources: &mut SessionResources,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) {
     resources.pending_inbound.clear();
     resources.rejected_inbound.clear();
@@ -4272,7 +4554,7 @@ async fn send_link_request(
 fn reap_concluded_requests(
     link: &Link,
     pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) {
     let active: HashSet<[u8; 16]> = link
         .pending_requests
@@ -4304,7 +4586,7 @@ fn reap_concluded_requests(
 fn conclude_request_resource_response(
     link: &mut Link,
     pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     request_id: [u8; 16],
     result: Result<LinkSessionReceivedResource, LinkSessionResourceError>,
 ) {
@@ -4406,7 +4688,7 @@ fn conclude_request_resource_response(
 fn conclude_packet_response(
     link: &mut Link,
     pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     request_id: [u8; 16],
     value: rmpv::Value,
 ) {
@@ -4446,7 +4728,7 @@ fn conclude_packet_response(
 fn deliver_session_response(
     link: &mut Link,
     pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     request_id: [u8; 16],
     body: ResponseBody,
 ) {
@@ -4582,7 +4864,7 @@ fn discard_undelivered_spool(command: &LinkSessionCommand) {
 fn fail_session_request(
     link: &mut Link,
     pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
     request_id: [u8; 16],
     error: LinkSessionError,
 ) {
@@ -4599,7 +4881,7 @@ fn fail_session_request(
 
 fn fail_pending_requests(
     pending_requests: &mut HashMap<[u8; 16], PendingSessionRequest>,
-    event_tx: &mpsc::Sender<LinkSessionEvent>,
+    event_tx: &SessionEvents,
 ) {
     for (request_id, pending) in pending_requests.drain() {
         let _ = pending.result_tx.send(Err(LinkSessionError::SessionClosed));
@@ -4690,6 +4972,34 @@ async fn send_unreceipted_packet(
             PacketAdmission::Sent
         }
     })
+}
+
+async fn send_identify(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    attached_interface: InterfaceId,
+    link: &mut Link,
+    public_key: &[u8; 64],
+    signature: [u8; 64],
+) -> Result<(), LinkSessionError> {
+    if link.state != LinkState::Active {
+        return Err(LinkSessionError::LinkNotActive);
+    }
+    let identify_data = link
+        .identify_with_fallible(public_key, |_| Some(signature))
+        .map_err(|_| LinkSessionError::LinkCrypto)?;
+    send_raw(
+        transport_tx,
+        attached_interface,
+        link.link_id,
+        build_data_packet(
+            link.link_id,
+            rns_wire::context::PacketContext::LinkIdentify,
+            &identify_data,
+        ),
+    )
+    .await?;
+    link.record_tx(identify_data.len());
+    Ok(())
 }
 
 async fn process_destination_event(
@@ -5237,6 +5547,220 @@ mod tests {
         }
     }
 
+    struct EstablishedSession {
+        session: LinkSession,
+        responder: Link,
+        delivery_tx: mpsc::Sender<DestinationEvent>,
+        transport_rx: mpsc::Receiver<TransportMessage>,
+        _lifecycle_tx: mpsc::UnboundedSender<rns_transport::messages::LinkEndpointLifecycleEvent>,
+    }
+
+    /// A running session over an established initiator Link on interface 1.
+    fn established_session(proof_strategy: ProofStrategy) -> EstablishedSession {
+        let destination_hash = [0xC7; 16];
+        let server_signing = Ed25519PrivateKey::generate();
+        let server_public = server_signing.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (mut responder, proof_data) =
+            Link::new_responder(&request_data, &server_signing, destination_hash, 1).unwrap();
+        let rtt_data = initiator
+            .validate_proof(&proof_data, &server_public, &server_public.to_bytes())
+            .unwrap();
+        responder.receive_rtt_packet(&rtt_data).unwrap();
+        let (transport_tx, transport_rx) = test_transport_channel(64);
+        let (delivery_tx, delivery_rx) = mpsc::channel(EVENT_BUFFER);
+        let (lifecycle_tx, endpoint_lifecycle_rx) = mpsc::unbounded_channel();
+        let mut registration = crate::link_endpoint::LinkEndpointCleanupGuard::new(
+            transport_tx.clone(),
+            initiator.link_id,
+            LinkEndpointRole::Initiator,
+        );
+        registration.endpoint_bound();
+        let session = LinkSession::spawn_actor(
+            transport_tx,
+            initiator,
+            EstablishedEndpoint {
+                attached_interface: 1,
+                interface_owner: None,
+                delivery_rx,
+                endpoint_lifecycle_rx,
+                registration,
+            },
+            (proof_strategy, None, None),
+        )
+        .unwrap();
+        EstablishedSession {
+            session,
+            responder,
+            delivery_tx,
+            transport_rx,
+            _lifecycle_tx: lifecycle_tx,
+        }
+    }
+
+    /// The next Link packet the session sends with `context`, past keepalives.
+    async fn next_link_packet(
+        rx: &mut mpsc::Receiver<TransportMessage>,
+        context: rns_wire::context::PacketContext,
+    ) -> (rns_wire::header::PacketHeader, Vec<u8>, Bytes) {
+        loop {
+            let sent = next_initiator_endpoint(rx).await;
+            let (header, offset) = rns_wire::header::PacketHeader::unpack(&sent.raw).unwrap();
+            if header.context == context {
+                return (header, sent.raw[offset..].to_vec(), sent.raw);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identify_reveals_the_identity_over_an_active_link() {
+        let mut established = established_session(ProofStrategy::ProveNone);
+        let identity = Identity::new();
+        established
+            .session
+            .handle
+            .identify(&identity)
+            .await
+            .unwrap();
+        let (_, body, _) = next_link_packet(
+            &mut established.transport_rx,
+            rns_wire::context::PacketContext::LinkIdentify,
+        )
+        .await;
+        assert_eq!(
+            established.responder.handle_identification(&body).unwrap(),
+            identity.get_public_key()
+        );
+        established.session.handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_handle_reports_the_establishment_rate_in_bits_per_second() {
+        let established = established_session(ProofStrategy::ProveNone);
+        let rate = established.session.handle.establishment_rate();
+        assert!(
+            rate.is_some_and(|rate| rate.is_finite() && rate > 0.0),
+            "{rate:?}"
+        );
+        established.session.handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn no_data_for_counts_from_the_last_payload_packet() {
+        let mut established = established_session(ProofStrategy::ProveNone);
+        let handle = established.session.handle.clone();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(handle.no_data_for().await.unwrap() >= Duration::from_millis(60));
+
+        handle.send_packet(b"data".to_vec()).await.unwrap();
+        next_link_packet(
+            &mut established.transport_rx,
+            rns_wire::context::PacketContext::None,
+        )
+        .await;
+        assert!(handle.no_data_for().await.unwrap() < Duration::from_millis(60));
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_link_handle_drives_an_initiator_session() {
+        let mut established = established_session(ProofStrategy::ProveNone);
+        let link = crate::link_handle::LinkHandle::from(established.session.handle.clone());
+        assert!(link.is_initiator());
+        assert_eq!(link.link_id(), established.responder.link_id);
+
+        let receipt = link.send_packet(b"direct".to_vec()).await.unwrap();
+        let proof = established
+            .responder
+            .prove_packet_with_local_signer(&receipt.packet_hash())
+            .unwrap();
+        established
+            .delivery_tx
+            .send(DestinationEvent::InboundPacket {
+                raw: build_proof_packet(
+                    established.responder.link_id,
+                    rns_wire::context::PacketContext::None,
+                    &proof,
+                ),
+                interface_owner: None,
+                interface_id: 1,
+                metrics: PacketMetrics::default(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), receipt.concluded())
+                .await
+                .unwrap(),
+            PacketDeliveryOutcome::Delivered { .. }
+        ));
+
+        let identity = Identity::new();
+        link.identify(&identity).await.unwrap();
+        let (_, body, _) = next_link_packet(
+            &mut established.transport_rx,
+            rns_wire::context::PacketContext::LinkIdentify,
+        )
+        .await;
+        assert_eq!(
+            established.responder.handle_identification(&body).unwrap(),
+            identity.get_public_key()
+        );
+        assert!(link.no_data_for().await.unwrap() < Duration::from_secs(5));
+
+        let resource = link
+            .send_resource(
+                b"propagated".to_vec(),
+                ResourceOptions {
+                    app_flag: true,
+                    ..ResourceOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resource.link_id(), established.responder.link_id);
+        let (_, body, _) = next_link_packet(
+            &mut established.transport_rx,
+            rns_wire::context::PacketContext::ResourceAdv,
+        )
+        .await;
+        let advertisement =
+            ResourceAdvertisement::unpack(&established.responder.decrypt(&body).unwrap()).unwrap();
+        assert!(advertisement.flags.app_flag);
+        assert_eq!(resource_logical_id(&advertisement), resource.resource_id());
+
+        link.close().await;
+        assert!(matches!(
+            resource.concluded().await,
+            Err(LinkSessionResourceError::SessionClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn identify_needs_an_active_link_as_python_does() {
+        let destination_hash = [0xC8; 16];
+        let server_signing = Ed25519PrivateKey::generate();
+        let server_public = server_signing.public_key();
+        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (_responder, proof_data) =
+            Link::new_responder(&request_data, &server_signing, destination_hash, 1).unwrap();
+        initiator
+            .validate_proof(&proof_data, &server_public, &server_public.to_bytes())
+            .unwrap();
+        initiator.state = LinkState::Stale;
+        let (transport_tx, _transport_rx) = test_transport_channel(1);
+        let identity = Identity::new();
+        let result = send_identify(
+            &transport_tx,
+            1,
+            &mut initiator,
+            &identity.get_public_key(),
+            [0; 64],
+        )
+        .await;
+        assert!(matches!(result, Err(LinkSessionError::LinkNotActive)));
+    }
+
     #[test]
     fn application_packets_use_link_destination_and_none_context() {
         let link_id = [0xAB; 16];
@@ -5254,6 +5778,7 @@ mod tests {
 
     #[test]
     fn split_resource_progress_counts_a_proved_segment_once() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let destination_hash = [0xAC; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -5283,6 +5808,7 @@ mod tests {
         let (conclusion_tx, _conclusion_rx) = oneshot::channel();
         let mut outbound = SessionOutboundResource::new(source, first, progress_tx, conclusion_tx);
 
+        let first_wire = outbound.transfer.resource.total_size;
         let (completed, progress) = outbound.mark_current_segment_complete();
         assert_eq!(completed, rns_protocol::resource::MAX_EFFICIENT_SIZE);
         assert!(progress > 0.0 && progress < 1.0);
@@ -5290,10 +5816,28 @@ mod tests {
             progress,
             rns_protocol::resource::MAX_EFFICIENT_SIZE as f64 / data_size as f64
         );
+        assert_eq!(outbound.transfer_size, first_wire);
+
+        // Resource.get_transfer_size: the wire bytes, here summed over both segments.
+        let second = outbound
+            .source
+            .next_segment(
+                &initiator.session_keys().unwrap(),
+                Duration::from_millis(100),
+                initiator.resource_sdu(),
+            )
+            .unwrap()
+            .unwrap();
+        outbound.replace_segment(second);
+        let second_wire = outbound.transfer.resource.total_size;
+        assert!(second_wire > 17, "encrypted and padded: {second_wire}");
+        outbound.mark_current_segment_complete();
+        assert_eq!(outbound.transfer_size, first_wire + second_wire);
     }
 
     #[tokio::test]
     async fn expired_inbound_resource_offer_is_rejected() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xAD; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -5330,6 +5874,7 @@ mod tests {
         );
         let (transport_tx, mut transport_rx) = test_transport_channel(1);
         let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(1);
+        let event_tx = SessionEvents::spawn(event_tx);
 
         assert!(
             !poll_inbound_resources(&transport_tx, 7, &mut initiator, &mut resources, &event_tx,)
@@ -5395,6 +5940,7 @@ mod tests {
         let (transport_tx, mut transport_rx) = test_transport_channel(16);
         let (command_tx, _command_rx) = mpsc::channel::<LinkSessionCommand>(8);
         let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(16);
+        let event_tx = SessionEvents::spawn(event_tx);
         let (offer_tx, mut offer_rx) = mpsc::channel::<LinkSessionResourceOffer>(1);
         process_inbound_resource_advertisement(
             &transport_tx,
@@ -5589,6 +6135,7 @@ mod tests {
             },
         );
         let (event_tx, _event_rx) = mpsc::channel(4);
+        let event_tx = SessionEvents::spawn(event_tx);
         conclude_inbound_resource(
             &mut resources,
             &event_tx,
@@ -5626,6 +6173,7 @@ mod tests {
 
     #[tokio::test]
     async fn application_packets_can_answer_while_link_is_stale() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBC; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -5662,6 +6210,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_packet_dropped_by_a_full_link_fifo_is_sent_as_far_as_the_link_knows() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         // Python's `Packet.send` succeeds when the interface drops the frame;
         // only a real transport failure may end the session.
         let destination_hash = [0xBD; 16];
@@ -5803,6 +6352,28 @@ mod tests {
         assert!(proofs.order.len() <= 4 * MAX_PENDING_PROOFS + 1);
     }
 
+    /// A manager's table holds receipts of many Links: a slow Link's receipt
+    /// sent first does not hold back a fast Link's timeout.
+    #[test]
+    fn each_receipt_times_out_on_its_own_deadline() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let mut proofs = PendingProofs::default();
+        proofs.insert([1; 32], ms(0), Duration::from_secs(60));
+        proofs.insert([2; 32], ms(0), Duration::from_millis(30));
+        let (tx, mut fast) = oneshot::channel();
+        proofs.track(&[2; 32], tx);
+        proofs.poll(ms(1_100));
+        assert!(matches!(
+            fast.try_recv(),
+            Ok(PacketDeliveryOutcome::TimedOut)
+        ));
+        assert!(
+            proofs.remove(&[1; 32], ms(1_200)),
+            "slow receipt still pending"
+        );
+    }
+
     /// Python culls timed-out receipts once a second (`Transport.jobs`,
     /// `receipts_check_interval`), so on a fast Link, whose proof timeout is
     /// milliseconds, a proof that trails a burst of sends still counts.
@@ -5851,8 +6422,115 @@ mod tests {
         assert!(proofs.remove(&hash(1), ms(1_600)));
     }
 
+    #[test]
+    fn tracked_receipts_conclude_as_python_packet_receipts() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(30);
+        let ms = |n: u64| start + Duration::from_millis(n);
+        let hash = |n: u32| {
+            let mut h = [0u8; 32];
+            h[..4].copy_from_slice(&n.to_be_bytes());
+            h
+        };
+        let tracked = |proofs: &mut PendingProofs, n: u32, at: Instant| {
+            proofs.insert(hash(n), at, timeout);
+            let (tx, rx) = oneshot::channel();
+            assert_eq!(proofs.track(&hash(n), tx), Some(at + timeout));
+            rx
+        };
+
+        let mut proofs = PendingProofs::default();
+        let mut delivered = tracked(&mut proofs, 1, ms(0));
+        let mut timed_out = tracked(&mut proofs, 2, ms(0));
+        assert!(proofs.remove(&hash(1), ms(20)));
+        assert_eq!(
+            delivered.try_recv(),
+            Ok(PacketDeliveryOutcome::Delivered {
+                rtt: Duration::from_millis(20)
+            })
+        );
+        // The periodic check concludes a receipt with no traffic at all.
+        assert!(timed_out.try_recv().is_err());
+        proofs.poll(ms(1_100));
+        assert_eq!(timed_out.try_recv(), Ok(PacketDeliveryOutcome::TimedOut));
+
+        let mut proofs = PendingProofs::default();
+        let mut culled = tracked(&mut proofs, 0, ms(0));
+        for n in 1..=MAX_PENDING_PROOFS as u32 {
+            proofs.insert(hash(n), ms(0), timeout);
+        }
+        assert_eq!(culled.try_recv(), Ok(PacketDeliveryOutcome::Culled));
+        assert_eq!(proofs.track(&hash(0), oneshot::channel().0), None);
+    }
+
+    #[tokio::test]
+    async fn a_receipted_packet_is_delivered_by_its_proof_or_times_out() {
+        let mut established = established_session(ProofStrategy::ProveNone);
+        let handle = established.session.handle.clone();
+        let receipt = handle
+            .send_packet_with_receipt(b"proved".to_vec())
+            .await
+            .unwrap();
+        let (_, _, raw) = next_link_packet(
+            &mut established.transport_rx,
+            rns_wire::context::PacketContext::None,
+        )
+        .await;
+        let packet_hash = rns_wire::hash::packet_hash(&raw, rns_wire::flags::HeaderType::Header1);
+        assert_eq!(receipt.packet_hash(), packet_hash);
+        let proof = established
+            .responder
+            .prove_packet_with_local_signer(&packet_hash)
+            .unwrap();
+        established
+            .delivery_tx
+            .send(DestinationEvent::InboundPacket {
+                raw: build_proof_packet(
+                    established.responder.link_id,
+                    rns_wire::context::PacketContext::None,
+                    &proof,
+                ),
+                interface_owner: None,
+                interface_id: 1,
+                metrics: PacketMetrics::default(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), receipt.concluded())
+                .await
+                .unwrap(),
+            PacketDeliveryOutcome::Delivered { .. }
+        ));
+
+        let unproved = handle
+            .send_packet_with_receipt(b"unproved".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), unproved.concluded())
+                .await
+                .unwrap(),
+            PacketDeliveryOutcome::TimedOut
+        );
+
+        // After the Link ends no proof can come: the receipt times out at its deadline.
+        let orphaned = handle
+            .send_packet_with_receipt(b"orphaned".to_vec())
+            .await
+            .unwrap();
+        handle.close().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), orphaned.concluded())
+                .await
+                .unwrap(),
+            PacketDeliveryOutcome::TimedOut
+        );
+    }
+
     #[tokio::test]
     async fn a_session_without_proofs_keeps_a_bounded_pending_set() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBB; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -5886,6 +6564,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_packet_without_receipt_reports_its_admission() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBA; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -5935,6 +6614,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_request_starts_a_request_resource() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBE; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -5949,6 +6629,7 @@ mod tests {
         let payload = vec![0u8; mdu];
         let (transport_tx, mut transport_rx) = test_transport_channel(1);
         let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(4);
+        let event_tx = SessionEvents::spawn(event_tx);
         let (command_tx, _command_rx) = mpsc::channel::<LinkSessionCommand>(4);
         let mut resources = SessionResources::default();
 
@@ -5991,6 +6672,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_resource_is_accepted_and_concludes_matching_request() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBF; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -6043,6 +6725,7 @@ mod tests {
         let (transport_tx, mut transport_rx) = test_transport_channel(8);
         let (command_tx, mut command_rx) = mpsc::channel::<LinkSessionCommand>(8);
         let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(8);
+        let event_tx = SessionEvents::spawn(event_tx);
         let (offer_tx, mut offer_rx) = mpsc::channel::<LinkSessionResourceOffer>(1);
         assert!(
             !process_inbound_resource_advertisement(
@@ -6124,6 +6807,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_resource_larger_than_advertised_is_rejected_on_received_bytes() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBF; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -6183,6 +6867,7 @@ mod tests {
         let (transport_tx, mut transport_rx) = test_transport_channel(8);
         let (command_tx, mut command_rx) = mpsc::channel::<LinkSessionCommand>(8);
         let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(8);
+        let event_tx = SessionEvents::spawn(event_tx);
         let (offer_tx, mut offer_rx) = mpsc::channel::<LinkSessionResourceOffer>(1);
         assert!(
             !process_inbound_resource_advertisement(
@@ -6267,6 +6952,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_responses_and_request_limits_between_runtime_peers() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use crate::destination_runtime::{DestinationRuntimeOptions, RegisteredDestination};
         use crate::link_manager::RequestOutcome;
         use rns_identity::destination::AllowPolicy;
@@ -6314,7 +7000,7 @@ mod tests {
                 destination_hash: handle.destination_hash(),
                 remote_public_key: server_public_key,
                 hops: 1,
-                establishment_timeout: Duration::from_secs(2),
+                establishment_timeout: Duration::from_secs(10),
                 client_label: "test.requests".into(),
                 identify: false,
                 track_phy_stats: false,
@@ -6398,6 +7084,7 @@ mod tests {
 
     #[tokio::test]
     async fn spooled_response_is_removed_unless_a_requester_receives_it() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let dir = std::env::temp_dir().join(format!(
             "rns-response-spool-{}",
             hex::encode(rns_crypto::random::random_bytes(8))
@@ -6459,6 +7146,7 @@ mod tests {
             PendingSessionRequest::new(result_tx, options, Duration::from_secs(5), true),
         )]);
         let (event_tx, _event_rx) = mpsc::channel::<LinkSessionEvent>(8);
+        let event_tx = SessionEvents::spawn(event_tx);
         deliver_session_response(
             &mut initiator,
             &mut pending_requests,
@@ -6480,6 +7168,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_actor_recovers_and_answers_data_received_after_stale() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let destination_hash = [0xBD; 16];
         let server_signing = Ed25519PrivateKey::generate();
         let server_public = server_signing.public_key();
@@ -6511,14 +7200,17 @@ mod tests {
         let (endpoint_lifecycle_tx, endpoint_lifecycle_rx) = mpsc::unbounded_channel();
         let (command_tx, command_rx) = mpsc::channel::<LinkSessionCommand>(16);
         let (event_tx, mut event_rx) = mpsc::channel::<LinkSessionEvent>(16);
+        let event_tx = SessionEvents::spawn(event_tx);
         let (resource_offer_tx, _resource_offer_rx) = mpsc::channel::<LinkSessionResourceOffer>(1);
         let (phy_stats_tx, phy_stats_rx) = watch::channel(LinkPhyStats::default());
         let handle = LinkSessionHandle {
             link_id,
             mdu,
             rtt: 0.0,
+            establishment_rate: None,
             command_tx: command_tx.clone(),
             phy_stats_rx,
+            inbound_dropped: event_tx.dropped(),
         };
         let mut registration = crate::link_endpoint::LinkEndpointCleanupGuard::new(
             transport_tx.clone(),
@@ -6762,7 +7454,7 @@ mod tests {
                 destination_hash,
                 remote_public_key: remote_identity.get_public_key(),
                 hops: 1,
-                establishment_timeout: Duration::from_secs(2),
+                establishment_timeout: Duration::from_secs(10),
                 client_label: "test.post-bind-failure".into(),
                 identify: false,
                 track_phy_stats: false,
@@ -6872,7 +7564,7 @@ mod tests {
                 destination_hash,
                 remote_public_key: server_identity.get_public_key(),
                 hops: 1,
-                establishment_timeout: Duration::from_secs(2),
+                establishment_timeout: Duration::from_secs(10),
                 client_label: "test.hostile-lrrtt".into(),
                 identify: false,
                 track_phy_stats: false,
@@ -6968,7 +7660,7 @@ mod tests {
                 destination_hash,
                 remote_public_key: server_public,
                 hops: 1,
-                establishment_timeout: Duration::from_secs(2),
+                establishment_timeout: Duration::from_secs(10),
                 client_label: "test.link-session".into(),
                 identify: true,
                 track_phy_stats: true,

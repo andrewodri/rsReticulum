@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::link_handle::LinkHandle;
 use crate::link_manager::{
     ChannelSendError, ChannelSendReceipt, DeferredAdmission, DeferredRequestResponder,
     DestinationAnnounceOptions, DestinationControlError, DestinationRequest, LinkChannelMessage,
@@ -210,6 +211,12 @@ impl DestinationHandle {
 
     pub(crate) fn command_tx(&self) -> &mpsc::Sender<LinkManagerCommand> {
         &self.command_tx
+    }
+
+    /// One of this destination's responder Links, as the `RNS.Link` Python
+    /// hands its callbacks.
+    pub fn link(&self, link_id: [u8; 16]) -> LinkHandle {
+        LinkHandle::responder(self.command_tx.clone(), link_id)
     }
 
     pub async fn announce(
@@ -810,6 +817,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_applies_policy_options_and_rejects_reserved_channel_types() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let identity = Identity::new();
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
 
@@ -848,7 +856,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_destination_hands_out_its_responder_links() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
+        let (transport_tx, _transport_rx) = mpsc::channel(16);
+        let registration = RegisteredDestination::register(
+            transport_tx,
+            Identity::new(),
+            "example.runtime.links",
+            DestinationRuntimeOptions::default(),
+        )
+        .await
+        .unwrap();
+        let link = registration.handle.link([0x42; 16]);
+        assert_eq!(link.link_id(), [0x42; 16]);
+        assert!(!link.is_initiator());
+        // The manager answers for the Link, which it does not hold.
+        assert!(matches!(
+            link.no_data_for().await,
+            Err(crate::link_handle::LinkHandleError::Responder(
+                LinkSendError::LinkNotFound
+            ))
+        ));
+        registration.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn registration_announces_and_deregisters_exact_destination() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let identity = Identity::new();
         let public = identity.get_public_key();
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -893,6 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_request_handler_answers_from_a_worker_thread() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (actor, transport_tx) = TransportActor::new();
         let dispatch = actor.link_endpoint_dispatch_handle();
         let actor_task = tokio::spawn(actor.run());
@@ -962,7 +997,7 @@ mod tests {
             .unwrap();
 
         let session = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(12),
             LinkSession::connect(
                 transport_tx.clone(),
                 Identity::new(),
@@ -970,7 +1005,7 @@ mod tests {
                     destination_hash: registration.handle.destination_hash(),
                     remote_public_key: server_public_key,
                     hops: 1,
-                    establishment_timeout: Duration::from_secs(2),
+                    establishment_timeout: Duration::from_secs(10),
                     client_label: "test.deferred".into(),
                     identify: true,
                     track_phy_stats: false,
@@ -1006,6 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn link_session_connects_to_destination_on_same_transport_actor() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (actor, transport_tx) = TransportActor::new();
         let actor_task = tokio::spawn(actor.run());
         let server_identity = Identity::new();
@@ -1023,7 +1059,7 @@ mod tests {
         let expected_client = client_identity.hash;
 
         let mut session = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(12),
             LinkSession::connect(
                 transport_tx.clone(),
                 client_identity,
@@ -1031,7 +1067,7 @@ mod tests {
                     destination_hash,
                     remote_public_key: server_public_key,
                     hops: 1,
-                    establishment_timeout: Duration::from_secs(2),
+                    establishment_timeout: Duration::from_secs(10),
                     client_label: "test.same-actor-link".into(),
                     identify: true,
                     track_phy_stats: false,
@@ -1104,6 +1140,7 @@ mod tests {
 
     #[tokio::test]
     async fn ratcheted_registration_advertises_and_decrypts_owned_ring() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let identity = Identity::new();
         let app_name = "example.runtime.ratcheted";
         let dir =
@@ -1166,11 +1203,13 @@ mod tests {
             .unwrap();
         let mut wrong_ratchet = ratchet;
         wrong_ratchet[0] ^= 0xFF;
+        // A path response, so the 1.6.2 timebase rule cannot defer it past the check.
         assert!(matches!(
             registration
                 .handle
                 .announce(DestinationAnnounceOptions {
                     ratchet: Some(wrong_ratchet),
+                    path_response: true,
                     ..DestinationAnnounceOptions::default()
                 })
                 .await,
@@ -1247,6 +1286,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_ratchet_setup_does_not_leak_transport_registration() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let identity = Identity::new();
         let root = std::env::temp_dir().join(format!(
             "reticulum_runtime_missing_ratchets_{}",

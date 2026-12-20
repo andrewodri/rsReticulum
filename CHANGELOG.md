@@ -4,6 +4,38 @@
 
 - `BenshiKISSInterface` recognises an out-of-date pairing (the radio refuses the encrypted status write with "Encryption is insufficient" or ATT error 0x0F/0x05). On Linux it removes the pairing through BlueZ and pairs again on the next connection (once, until a pairing works). Elsewhere it logs how to fix it and carries on without radio status, since BLE KISS needs no pairing. `rnbenshi-rs` explains the same error.
 - Benshi radio picker: `rnbenshi-rs pick` lists nearby radios with the BLE KISS service (name, identifier, nickname, command service), checks the one picked by connecting once, and saves it with an optional nickname and as the default (`storage/benshi_radios.json`). `BenshiKISSInterface` without `device`, or with `device = default`, connects to the default radio; `device` may also be a saved nickname. `--radio-control` lists only radios with the Benshi command service and records the radio control toggle. `rnbenshi-rs saved` and `forget` manage the list. Library: `benshi_kiss::radios` (`RadioStore`, `picker_entries`) and `link::check_benshi_radio`; discovery now asks the OS for connected radios by each service, so a radio with only the command service is no longer reported as having the KISS service.
+- `rns_runtime::reticulum::spawn_benshi_kiss_runtime` starts a `BenshiKISSInterface` in a running instance, for apps that add radios without a restart, and returns its id and the radio link's state (`RuntimeBenshiInterface`).
+
+## 1.6.1 - 2026-12-19
+
+- Applications can use the complete Link, as Python's `RNS.Link` offers it: one handle for both sides of a Link, delivery receipts, and identification once a Link is up.
+- Resources can carry the application flag, and their receipts report the transfer size.
+- rns-runtime can be built without SQLite.
+- A few Link and Resource options gained fields; see the [1.6 migration guide](api/migrations/1.6.md).
+
+## 1.6.0 - 2026-12-16
+
+- Follows Reticulum 1.6.2's stamp rules by default: announces, path requests and link requests are checked against their stamp costs, and link requests are always stamped (`StampPolicy`, `LinkStampPolicy`). Embedders can still set their own policy.
+- Interface discovery stamps are made over the info hash itself, as 1.6.2 makes them, and the earlier form is still accepted. `RNS.Stamps`' default workblock (`WORKBLOCK_EXPAND_ROUNDS`) is the non-expanded one.
+- Discovery auto-connects to Backbone hubs on RNS 1.6.1 or rsRNS 1.6.0 and later.
+- A discoverable interface is published from a transport instance or one with a static transport identity, and a warning names any other.
+- Announces from one destination are spaced at least a second apart: one asked for in the same second waits 2.5 s.
+- Outgoing Resources are registered before their advertisement leaves, and concurrent link-request stamps share the CPUs between them.
+- A Link's packets reach their consumer in order without ever holding up the Link: past 2048 waiting, the oldest packet makes room and is counted (`LinkSessionHandle::inbound_dropped`, `LinkManager::inbound_packets_dropped`), and a Link's packet callback runs on its own thread, as in Reticulum 1.6.2.
+- UV-K1 radios work as KISS interfaces over USB on Android, as in Reticulum 1.6.2: they are listed, use the CDC driver with 64-byte writes and short reads, and a USB write error on Android KISS now counts as an interface error for `panic_on_interface_error`.
+- Embedders can show stamp work as it happens: `ReticulumHandle::subscribe_stamp_events` reports destination, link-request and path-request stamps started, finished, cancelled or timed out, and announces held until their stamp is ready, and traffic totals count announces, path requests and link requests dropped for a missing or low stamp.
+- `rngit-rs` media conversion decides an image's type from its content, converts only PNG, JPEG, GIF, TIFF, WebP, and BMP up to 32 MiB with the decoder for that type, and finishes within its timeout; `rns_git::media` adds `detect_image_format`, `SUPPORTED_IMAGE_EXTS`, and `convert_file_to_webp`.
+
+## 1.5.5 - 2026-12-14
+
+- Local Network manages its connection better in the background (`mobile-throttle`): presence checks follow the background beacon rate, so links stay steady while the app rests and the phone does less work.
+
+## 1.5.4 - 2026-12-12
+
+- SQLite moves to rusqlite 0.43 (bundled SQLite from libsqlite3-sys 0.40), clearing RUSTSEC-2026-0459 (CVE-2026-119375). `url` 2.5.9 and `zip` 9.0.5 clear RUSTSEC-2026-0592 and RUSTSEC-2026-0548; `anyhow`, `rand`, `rustix` and `tokio` move to versions without their unsoundness advisories. No API or wire changes.
+
+## 1.5.3 - 2026-12-11
+
 - Processes starting together share one transport identity: one that found the file published just after it looked no longer overwrites it as unreadable, which left that process with an identity nobody else had.
 - Bluetooth Peer on iPhone and Mac: a link whose server removed or replaced its service (an Android phone turning Bluetooth Peer off and on keeps the radio link up) is ended and reconnected, instead of staying "connected" while every packet sent on it was lost.
 - Bluetooth Peer on Mac: turning it off and on again in the same process brings the GATT server back. macOS reports any second CBPeripheralManager in a process as Unsupported, so the first is kept and reused, as the central's already was; before, the Mac stopped advertising after its first stop until restart. A connect still in flight when its session stops is cancelled, instead of finishing later as a link nothing owns, which made every later connect to that device time out and back off for 5 minutes.
@@ -26,7 +58,7 @@
 - TCP and Backbone interfaces leave socket buffer sizes to the operating system, as Python's TCPInterface does. They pinned them (TCP at 128 KiB, Backbone at 1 MiB with 32 KiB to receive on accepted connections), which turns the kernel's autotuning off and capped each hop at about that much per round trip: a 60 ms hop at about 30 Mbps. Backbone's 32 KiB is a deliberate difference from BackboneInterface.py, which still pins it.
 - Bluetooth Peer speaks only its own service. The Columba compatibility service is gone from every platform's GATT server and from scanning: the two never interoperated (Columba requires an identity handshake and frames every packet), so Columba devices only connected to be dropped. `COLUMBA_*` UUIDs, `PeerProtocol::Columba` and `AdvertisedProtocol::Columba` are removed, and `classify_protocol` takes only the Ratspeak UUID; see the [1.5 migration guide](api/migrations/1.5.md).
 - Bluetooth Peer on Linux and Windows: our notifications to a connected phone are sized to it. Every frame was 244 bytes, which needs an ATT MTU of 247, so a phone at 185 (common on iPhone) lost every packet over about 180 bytes. Windows uses the smallest subscriber's limit; Linux learns each central's MTU from its writes, under the 182-byte ceiling of our own writes. On Linux, a packet sent right behind another is no longer dropped: the notifier was out of its registry while the previous send ran, so the next frame found none.
-- `rnsd-rs --exampleconfig` shows `hop_limiter` in a `[filter]` section, where it takes effect. A `hop_limiter` under `[reticulum]` still has no effect, as in Python Reticulum, and now logs a warning.
+- `rnsd-rs --exampleconfig` shows `hop_limiter` in a `[filter]` section, where it takes effect. A `hop_limiter` under `[reticulum]` still has no effect, as in Python Reticulum, and now logs a warning. Thanks @l5yth and @MysticRyuujin.
 
 ## 1.5.2 - 2026-12-08
 

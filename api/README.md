@@ -1,7 +1,8 @@
 # Rust API
 
-This guide describes the 1.5.2 API, published as v1.5.2. The [1.5 migration
-guide](migrations/1.5.md) covers source and configuration changes.
+This guide describes the 1.6.0 API, published as v1.6.0. The [1.6 migration
+guide](migrations/1.6.md) covers the move from 1.5; the [1.5 migration guide](migrations/1.5.md) covers
+the earlier source and configuration changes.
 
 Application code should begin with `rns_runtime::prelude`. It collects the
 runtime handle and the commonly used identity, destination, packet, Link,
@@ -76,6 +77,9 @@ The [capacity, IFAC, and receipt migration guide](migrations/capacity-and-receip
 
 ## Stability
 
+The 1.6 line follows Reticulum 1.6.2: stamps are made and enforced by default, and
+link requests are always stamped. See the [1.6 migration guide](migrations/1.6.md).
+
 The 1.5 line follows Reticulum 1.6.0, and 1.6.1 from 1.5.1. It makes the transport actor's state
 private, marks growing enums and structs `#[non_exhaustive]`, keeps known
 destinations, ratchets, and cached announces in upstream's SQLite stores, and
@@ -88,8 +92,9 @@ unknown values remain distinct from real zero. It also replaces publicly mutable
 recursive discovery state with detached observations and exact requester
 cancellation. See the [1.3 migration guide](migrations/1.3.md) for both changes
 and their source, wire, and storage behavior. Normal runtime lookup/recovery
-APIs remain unchanged. Project minor releases can include breaking API changes;
-select an explicit compatible dependency line or reviewed immutable source pin.
+APIs remain unchanged. Any release, a patch included, can change the API of a
+provisional crate, and its migration guide records each change; select a
+reviewed immutable source pin.
 
 Applications that own retry policy can obtain
 `ReticulumHandle::path_recovery_handle()` (also available from the application

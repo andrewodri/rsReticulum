@@ -1,7 +1,9 @@
 //! Network stamp policy: the switches and costs Python keeps on `Transport`.
 //!
 //! Python reference: `RNS/Transport.py` and the `[stamps]` parser in
-//! `RNS/Reticulum.py` (1.6.1).
+//! `RNS/Reticulum.py` (1.6.2).
+
+use std::time::Duration;
 
 pub use rns_identity::stamps::{LINK_COST_CAP, STAMP_COST_CAP};
 
@@ -12,14 +14,141 @@ pub const STAMPER_PR_QUEUE_LENGTH: usize = 32;
 /// Not configurable in Python 1.6.1.
 pub const STAMPER_AN_QUEUE_LENGTH: usize = 32;
 
+/// Stamp work as it happens, for an activity view. Values and costs are in
+/// bits; `elapsed` is the time spent generating. Rust-only.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum StampEvent {
+    /// Generating the stamp a local destination announces with began.
+    DestinationStampStarted {
+        destination_hash: [u8; 16],
+        target: f64,
+    },
+    /// The destination stamp was generated and saved.
+    DestinationStampFinished {
+        destination_hash: [u8; 16],
+        value: f64,
+        elapsed: Duration,
+    },
+    /// Its owner went away before the stamp was ready.
+    DestinationStampCancelled {
+        destination_hash: [u8; 16],
+        elapsed: Duration,
+    },
+    /// No stamp could be generated; announces held for it are dropped.
+    DestinationStampFailed {
+        destination_hash: [u8; 16],
+        elapsed: Duration,
+    },
+    /// An announce waits for its destination's stamp.
+    AnnounceHeld {
+        destination_hash: [u8; 16],
+        path_response: bool,
+    },
+    /// A held announce leaves with its stamp.
+    AnnounceReleased {
+        destination_hash: [u8; 16],
+        path_response: bool,
+    },
+    /// Generating a link request stamp began, at the cost the destination
+    /// announced or, when `announced` is false, the default `lr_cost`.
+    LinkRequestStampStarted {
+        destination_hash: [u8; 16],
+        cost: f64,
+        announced: bool,
+    },
+    /// The link request leaves with its stamp.
+    LinkRequestStampFinished {
+        destination_hash: [u8; 16],
+        cost: f64,
+        elapsed: Duration,
+    },
+    /// The link attempt was abandoned before the stamp was ready.
+    LinkRequestStampCancelled {
+        destination_hash: [u8; 16],
+        cost: f64,
+        elapsed: Duration,
+    },
+    /// `lr_stamp_timeout` passed; the link is not requested.
+    LinkRequestStampTimedOut {
+        destination_hash: [u8; 16],
+        cost: f64,
+        elapsed: Duration,
+    },
+    /// The cost could not be generated for; the link is not requested.
+    LinkRequestStampFailed {
+        destination_hash: [u8; 16],
+        cost: f64,
+        elapsed: Duration,
+    },
+    /// A path request stamp was generated; the request is sent.
+    PathRequestStampGenerated {
+        destination_hash: [u8; 16],
+        value: f64,
+        elapsed: Duration,
+    },
+    /// `pr_stamp_timeout` passed; the path request is not sent.
+    PathRequestStampTimedOut {
+        destination_hash: [u8; 16],
+        elapsed: Duration,
+    },
+}
+
+impl StampEvent {
+    /// The destination the stamp is for.
+    pub fn destination_hash(&self) -> [u8; 16] {
+        match self {
+            Self::DestinationStampStarted {
+                destination_hash, ..
+            }
+            | Self::DestinationStampFinished {
+                destination_hash, ..
+            }
+            | Self::DestinationStampCancelled {
+                destination_hash, ..
+            }
+            | Self::DestinationStampFailed {
+                destination_hash, ..
+            }
+            | Self::AnnounceHeld {
+                destination_hash, ..
+            }
+            | Self::AnnounceReleased {
+                destination_hash, ..
+            }
+            | Self::LinkRequestStampStarted {
+                destination_hash, ..
+            }
+            | Self::LinkRequestStampFinished {
+                destination_hash, ..
+            }
+            | Self::LinkRequestStampCancelled {
+                destination_hash, ..
+            }
+            | Self::LinkRequestStampTimedOut {
+                destination_hash, ..
+            }
+            | Self::LinkRequestStampFailed {
+                destination_hash, ..
+            }
+            | Self::PathRequestStampGenerated {
+                destination_hash, ..
+            }
+            | Self::PathRequestStampTimedOut {
+                destination_hash, ..
+            } => *destination_hash,
+        }
+    }
+}
+
 /// Effective stamp generation and enforcement policy for one instance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StampPolicy {
     /// Python `STAMPS_ENABLED`: check for and validate stamps.
     pub stamps_enabled: bool,
-    /// Python `STAMPS_ENFORCED`.
+    /// Python `STAMPS_ENFORCED`, on by default since 1.6.2.
     pub stamps_enforced: bool,
-    /// Python `LR_STAMPS_ENFORCED`.
+    /// Python `LR_STAMPS_ENFORCED`, on by default since 1.6.2.
     pub lr_stamps_enforced: bool,
     /// Python `STAMP_DESTINATIONS`, on by default since 1.6.1.
     pub stamp_destinations: bool,
@@ -27,7 +156,7 @@ pub struct StampPolicy {
     pub stamp_prs: bool,
     /// Python `STAMP_LRS`.
     pub stamp_lrs: bool,
-    /// Python `ALWAYS_STAMP_LRS`.
+    /// Python `ALWAYS_STAMP_LRS`, on by default since 1.6.2.
     pub always_stamp_lrs: bool,
     /// Python `DESTINATION_COST`.
     pub destination_cost: f64,
@@ -49,12 +178,12 @@ impl Default for StampPolicy {
     fn default() -> Self {
         Self {
             stamps_enabled: true,
-            stamps_enforced: false,
-            lr_stamps_enforced: false,
+            stamps_enforced: true,
+            lr_stamps_enforced: true,
             stamp_destinations: true,
             stamp_prs: true,
             stamp_lrs: true,
-            always_stamp_lrs: false,
+            always_stamp_lrs: true,
             destination_cost: 23.5,
             destination_value: 25.0,
             pr_cost: 15.8,
@@ -129,12 +258,12 @@ mod tests {
     fn default_matches_python_transport_defaults() {
         let p = StampPolicy::default();
         assert!(p.stamps_enabled);
-        assert!(!p.stamps_enforced);
-        assert!(!p.lr_stamps_enforced);
+        assert!(p.stamps_enforced);
+        assert!(p.lr_stamps_enforced);
         assert!(p.stamp_destinations);
         assert!(p.stamp_prs);
         assert!(p.stamp_lrs);
-        assert!(!p.always_stamp_lrs);
+        assert!(p.always_stamp_lrs);
         assert_eq!(p.destination_cost, 23.5);
         assert_eq!(p.destination_value, 25.0);
         assert_eq!(p.pr_cost, 15.8);
@@ -171,8 +300,11 @@ mod tests {
         };
         p.enable_stamping();
         assert!(p.stamp_destinations && p.stamp_prs && p.stamp_lrs);
-        assert!(!p.stamps_enforced && !p.lr_stamps_enforced);
-        let mut p = StampPolicy::default();
+        let mut p = StampPolicy {
+            stamps_enforced: false,
+            lr_stamps_enforced: false,
+            ..StampPolicy::default()
+        };
         p.enforce();
         assert!(p.stamps_enforced && p.lr_stamps_enforced);
     }

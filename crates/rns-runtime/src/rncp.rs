@@ -822,6 +822,7 @@ pub async fn rncp_send_file(request: RncpSendRequest<'_>) -> Result<RncpOutcome,
     let options = ResourceOptions {
         auto_compress,
         metadata: Some(pack_metadata(file_name)),
+        ..ResourceOptions::default()
     };
     let prepared = interruptible(shutdown, async move {
         tokio::task::spawn_blocking(move || PreparedResourceSource::prepare(source, options))
@@ -2079,6 +2080,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_requested_before_lrrtt_still_advertises_the_file() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use rns_transport::messages::{LinkEndpointBindResult, LinkEndpointSendResult};
         use rns_wire::context::PacketContext;
 
@@ -2394,6 +2396,7 @@ mod tests {
 
     #[test]
     fn link_close_packet_uses_authenticated_teardown_payload() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0x33; 16];
         let responder_key = rns_crypto::ed25519::Ed25519PrivateKey::generate();
         let responder_pub = responder_key.public_key();

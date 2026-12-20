@@ -1199,6 +1199,10 @@ pub struct LinkConnectOptions {
     /// accepted to a file is not bound by it. See
     /// [`rns_protocol::resource::DEFAULT_INBOUND_REASSEMBLY_LIMIT`].
     pub inbound_reassembly_limit: Option<usize>,
+    /// Proof policy for inbound Link packets, as the owning Destination's
+    /// in Python: `ProveAll` proves each before it is delivered, as an
+    /// application calling `packet.prove()` on receipt does.
+    pub proof_strategy: rns_identity::destination::ProofStrategy,
 }
 
 impl Default for LinkConnectOptions {
@@ -1212,6 +1216,7 @@ impl Default for LinkConnectOptions {
             inbound_reassembly_limit: Some(
                 rns_protocol::resource::DEFAULT_INBOUND_REASSEMBLY_LIMIT,
             ),
+            proof_strategy: rns_identity::destination::ProofStrategy::ProveNone,
         }
     }
 }
@@ -1228,6 +1233,105 @@ pub enum LinkConnectError {
     IdentityUnavailable(String),
     #[error("Link session failed: {0}")]
     Session(#[from] LinkSessionError),
+}
+
+/// Open a persistent [`LinkSession`] through a transport actor, as
+/// [`ReticulumHandle::connect_link`] does: resolve the destination's identity,
+/// requesting a path when needed, then connect with Python's establishment
+/// timeout (`Link.__init__`), the first-hop timeout plus the per-hop timeout
+/// times at least one hop. Hops and the first-hop timeout come from this
+/// actor's path table; file responses default to the system temp dir.
+pub async fn connect_link_on_transport(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    destination_hash: [u8; 16],
+    local_identity: Identity,
+    options: LinkConnectOptions,
+) -> Result<LinkSession, LinkConnectError> {
+    connect_link_with(
+        transport_tx,
+        destination_hash,
+        local_identity,
+        &options,
+        None,
+    )
+    .await
+}
+
+async fn connect_link_with(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    destination_hash: [u8; 16],
+    local_identity: Identity,
+    options: &LinkConnectOptions,
+    runtime: Option<&ReticulumHandle>,
+) -> Result<LinkSession, LinkConnectError> {
+    let config =
+        resolve_link_session_config(transport_tx, destination_hash, options, runtime).await?;
+    LinkSession::connect(transport_tx.clone(), local_identity, config)
+        .await
+        .map_err(LinkConnectError::Session)
+}
+
+/// A runtime answers path queries through its shared instance when it is a client of one.
+async fn resolve_link_session_config(
+    transport_tx: &mpsc::Sender<TransportMessage>,
+    destination_hash: [u8; 16],
+    options: &LinkConnectOptions,
+    runtime: Option<&ReticulumHandle>,
+) -> Result<LinkSessionConfig, LinkConnectError> {
+    let recalled = crate::destination_resolver::resolve_destination_on_transport(
+        transport_tx,
+        destination_hash,
+        crate::destination_resolver::DestinationResolveOptions::new(options.path_timeout),
+    )
+    .await?;
+    let recalled = recalled_destination_from_rpc(recalled)?;
+    // Link.py takes the hop count from `Transport.hops_to`, the path, never
+    // from the remembered announce, whose hop count may be older or unknown.
+    let (hops, establishment_timeout) = match runtime {
+        Some(runtime) => {
+            let hops = runtime.hops_to(destination_hash).await?;
+            let timeout = match options.establishment_timeout {
+                Some(timeout) => timeout,
+                None => link_establishment_timeout(
+                    runtime.first_hop_timeout(destination_hash).await?,
+                    hops,
+                )?,
+            };
+            (hops, timeout)
+        }
+        None => {
+            let (hops, first_hop_timeout) =
+                crate::link_endpoint::initiator_path_timing(transport_tx, destination_hash)
+                    .await
+                    .map_err(|_| ControlError::ChannelClosed)?;
+            let timeout = match options.establishment_timeout {
+                Some(timeout) => timeout,
+                None => link_establishment_timeout(
+                    Duration::try_from_secs_f64(first_hop_timeout).map_err(|_| {
+                        ControlError::UnexpectedResponse {
+                            operation: "first-hop timeout query",
+                        }
+                    })?,
+                    hops,
+                )?,
+            };
+            (hops, timeout)
+        }
+    };
+
+    Ok(LinkSessionConfig {
+        destination_hash,
+        remote_public_key: recalled.identity.get_public_key(),
+        hops,
+        establishment_timeout,
+        client_label: options.client_label.clone(),
+        identify: options.identify,
+        track_phy_stats: options.track_phy_stats,
+        proof_strategy: options.proof_strategy,
+        resource_dir: runtime
+            .map(|runtime| StoragePaths::from_config_dir(&runtime.config_dir).resource_dir),
+        inbound_reassembly_limit: options.inbound_reassembly_limit,
+    })
 }
 
 fn link_establishment_timeout(
@@ -1385,6 +1489,16 @@ impl ReticulumHandle {
         &self,
     ) -> tokio::sync::broadcast::Receiver<InterfaceDetach> {
         self.interface_detaches.subscribe()
+    }
+
+    /// Stamp work as it happens: destination, link request and path request
+    /// stamps, and announces held for a stamp. The stamp workers serve the
+    /// whole process, so this reports every instance in it; the first
+    /// subscriber also gets events made before it.
+    pub fn subscribe_stamp_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::stamp_events::StampEvent> {
+        crate::stamp_events::subscribe()
     }
 
     /// Last authenticated shared-client state. Generic automatic clients do
@@ -1557,49 +1671,14 @@ impl ReticulumHandle {
         local_identity: Identity,
         options: LinkConnectOptions,
     ) -> Result<LinkSession, LinkConnectError> {
-        let config = self
-            .resolve_link_session_config(destination_hash, &options)
-            .await?;
-        LinkSession::connect(self.transport_tx.clone(), local_identity, config)
-            .await
-            .map_err(LinkConnectError::Session)
-    }
-
-    async fn resolve_link_session_config(
-        &self,
-        destination_hash: [u8; 16],
-        options: &LinkConnectOptions,
-    ) -> Result<LinkSessionConfig, LinkConnectError> {
-        let recalled = crate::destination_resolver::resolve_destination_on_transport(
+        connect_link_with(
             &self.transport_tx,
             destination_hash,
-            crate::destination_resolver::DestinationResolveOptions::new(options.path_timeout),
+            local_identity,
+            &options,
+            Some(self),
         )
-        .await?;
-        let recalled = recalled_destination_from_rpc(recalled)?;
-        // Link.py takes the hop count from `Transport.hops_to`, the path, never
-        // from the remembered announce, whose hop count may be older or unknown.
-        let hops = self.hops_to(destination_hash).await?;
-        let establishment_timeout = match options.establishment_timeout {
-            Some(timeout) => timeout,
-            None => {
-                let first_hop_timeout = self.first_hop_timeout(destination_hash).await?;
-                link_establishment_timeout(first_hop_timeout, hops)?
-            }
-        };
-
-        Ok(LinkSessionConfig {
-            destination_hash,
-            remote_public_key: recalled.identity.get_public_key(),
-            hops,
-            establishment_timeout,
-            client_label: options.client_label.clone(),
-            identify: options.identify,
-            track_phy_stats: options.track_phy_stats,
-            proof_strategy: rns_identity::destination::ProofStrategy::ProveNone,
-            resource_dir: Some(StoragePaths::from_config_dir(&self.config_dir).resource_dir),
-            inbound_reassembly_limit: options.inbound_reassembly_limit,
-        })
+        .await
     }
 
     /// Subscribe to matching validated announce events with capacity 128.
@@ -1842,10 +1921,14 @@ impl ReticulumHandle {
             send_elapsed = Some(started.elapsed());
             rx.await.map_err(|_| ControlError::ChannelClosed)
         };
-        let result = match tokio::time::timeout(timeout, transaction).await {
+        let mut result = match tokio::time::timeout(timeout, transaction).await {
             Ok(result) => result,
             Err(_) => Err(ControlError::Timeout(timeout)),
         };
+        if let Ok(TransportQueryResponse::TrafficTotals(totals)) = &mut result {
+            totals.link_requests_refused_low_stamp =
+                crate::stamp_events::link_requests_refused_low_stamp();
+        }
         let total = started.elapsed();
         if result.is_err() || total > Duration::from_millis(1000) {
             tracing::warn!(
@@ -3985,21 +4068,6 @@ impl ReticulumConfig {
             }
         }
 
-        // Python promotes the identity while synthesizing a discoverable
-        // interface (Reticulum.py).
-        if !rc.enable_transport
-            && !rc.static_transport_identity
-            && config
-                .subsections("interfaces")
-                .iter()
-                .any(|(_, section)| section.get_bool("discoverable") == Some(true))
-        {
-            tracing::warn!(
-                "Discoverable interface was configured, enabling static transport identity on non-transport instance"
-            );
-            rc.static_transport_identity = true;
-        }
-
         if let Some(sec) = config.section("logging") {
             if let Some(level) = config_int("logging", sec, "loglevel")? {
                 rc.loglevel = level.clamp(0, 8) as i32;
@@ -4053,6 +4121,13 @@ fn misplaced_hop_limiter_warning(reticulum: &ConfigSection) -> Option<&'static s
 /// `static_transport_identity` is unset.
 fn uses_ephemeral_transport_identity(rc: &ReticulumConfig) -> bool {
     !rc.enable_transport && !rc.static_transport_identity
+}
+
+/// Python 1.6.2 Reticulum.py: an instance with an ephemeral transport identity
+/// refuses `discoverable = yes`, so those interfaces are not announced or
+/// mode-corrected and their `discovery_*` keys are not read.
+fn discovery_permitted(rc: &ReticulumConfig) -> bool {
+    !uses_ephemeral_transport_identity(rc)
 }
 
 /// Python 1.3.8 Transport.py: per-boot random hop delta,
@@ -4217,6 +4292,7 @@ pub async fn init_with_policy_holding(
     if rc.local_hops_delta {
         actor_options.local_hops_delta = generate_local_hops_delta();
     }
+    actor_options.stamp_events = Some(crate::stamp_events::sender());
     let (mut actor, transport_tx) = rns_transport::actor::TransportActor::new_with_options(
         4096,
         rc.hashlist_maxsize,
@@ -4796,16 +4872,17 @@ pub async fn init_with_policy_holding(
         tracing::debug!("synthesized {} interfaces from config", interfaces.len());
     }
     for iface_config in &mut interfaces {
-        apply_discovery_mode_autocorrect(&config, iface_config);
+        apply_discovery_mode_autocorrect(&config, iface_config, discovery_permitted(&rc));
     }
     let interfaces = interfaces;
 
     let discovery_runtime = Arc::new(DiscoveryRuntime::default());
     discovery_runtime.announcer_configured.store(
-        config
-            .subsections("interfaces")
-            .iter()
-            .any(|(_, section)| section.get_bool("discoverable") == Some(true)),
+        discovery_permitted(&rc)
+            && config
+                .subsections("interfaces")
+                .iter()
+                .any(|(_, section)| section.get_bool("discoverable") == Some(true)),
         Ordering::Release,
     );
     if let Ok(store) = DiscoveryStore::open(&paths.storage_dir) {
@@ -5449,6 +5526,7 @@ impl<'a> InterfaceStarter<'a> {
             iface_config,
             &post_init,
             self.rc.enable_transport,
+            discovery_permitted(self.rc),
             &self.rc.stamps,
         )
         .map_err(|error| InterfaceStartupAbort::Unwound(ReticulumError::Config(error)))?;
@@ -7719,13 +7797,15 @@ fn interface_config_mode_mut(
 fn apply_discovery_mode_autocorrect(
     config: &Config,
     iface_config: &mut interface_factory::InterfaceConfig,
+    discovery_permitted: bool,
 ) {
     use rns_interface::traits::InterfaceMode;
 
     let Some(section) = interface_section(config, iface_config) else {
         return;
     };
-    if !section.get_bool("discoverable").unwrap_or(false)
+    if !discovery_permitted
+        || !section.get_bool("discoverable").unwrap_or(false)
         || section.get_bool("ignore_config_warnings").unwrap_or(false)
     {
         return;
@@ -7790,6 +7870,7 @@ fn discovery_config_for_interface(
     iface_config: &interface_factory::InterfaceConfig,
     post_init: &interface_factory::InterfacePostInit,
     transport_enabled: bool,
+    discovery_permitted: bool,
     stamps: &rns_transport::stamps::StampPolicy,
 ) -> Result<Option<DiscoveryInterfaceConfig>, ConfigError> {
     let Some(section) = interface_section(config, iface_config) else {
@@ -7814,6 +7895,12 @@ fn discovery_config_for_interface(
             .transpose()
     };
     if bool_key("discoverable")? != Some(true) {
+        return Ok(None);
+    }
+    if !discovery_permitted {
+        tracing::warn!(
+            "The interface \"{iface_name}\" was configured discoverable, but this instance has transport disabled and is using an ephemeral transport identity. To make interfaces discoverable on a non-transport instance, add \"static_transport_identity = yes\" to the [reticulum] section."
+        );
         return Ok(None);
     }
 
@@ -8239,6 +8326,8 @@ async fn run_discovery_publisher(
     };
     crate::destination_stamper::load_stored_stamp(&mut discovery_destination, announce_identity);
     let mut discovery_stamps = crate::destination_stamper::DestinationStamps::<()>::new();
+    // Destination.announce (1.6.2): no two announces from one destination in the same second.
+    let mut announce_timebase = 0u64;
     let mut registered: HashMap<u64, Option<String>> = HashMap::new();
     // Python's last_discovery_announce and job sleep (Discovery.py).
     let mut last_announce: HashMap<u64, tokio::time::Instant> = HashMap::new();
@@ -8477,6 +8566,9 @@ async fn run_discovery_publisher(
             };
             let request = publication.prepared.request();
             let wire_now = unix_now();
+            if wire_now as u64 <= announce_timebase {
+                continue;
+            }
             match rns_identity::destination::AnnounceTime::new(wire_now as u64, wire_now).and_then(
                 |time| {
                     discovery_destination.announce_packet_with_ext_at(
@@ -8491,6 +8583,7 @@ async fn run_discovery_publisher(
                 },
             ) {
                 Ok(raw) => {
+                    announce_timebase = wire_now as u64;
                     // A full admission lane is retried on the next bounded
                     // tick without repeating proof-of-work or logging each poll.
                     if let Ok(pending) = handle.announce_dispatch.try_dispatch(
@@ -9204,7 +9297,11 @@ async fn attach_interface_section(
     interface_factory::validate_stamp_costs(name, section).map_err(|e| e.to_string())?;
     let mut iface_config =
         interface_factory::synthesize_interface(name, section).map_err(|e| e.to_string())?;
-    apply_discovery_mode_autocorrect(config, &mut iface_config);
+    apply_discovery_mode_autocorrect(
+        config,
+        &mut iface_config,
+        discovery_permitted(&handle.config),
+    );
     let mut post_init =
         get_post_init_for_config(config, &iface_config).map_err(|e| e.to_string())?;
     finalize_post_init(&mut post_init, &handle.config);
@@ -9215,6 +9312,7 @@ async fn attach_interface_section(
         &iface_config,
         &post_init,
         handle.config.enable_transport,
+        discovery_permitted(&handle.config),
         &handle.config.stamps,
     )
     .map_err(|e| e.to_string())?;
@@ -10621,6 +10719,81 @@ impl Drop for BlePeerSessionGuard {
     }
 }
 
+/// The interface's config for a `BenshiKISSInterface` section, with its
+/// `device` resolved against the saved radios in `storage_dir`.
+#[cfg(feature = "ble")]
+fn benshi_kiss_driver_config(
+    c: &interface_factory::BenshiKISSInterfaceConfig,
+    storage_dir: &Path,
+) -> Result<rns_interface::benshi_kiss::BenshiKISSConfig, String> {
+    let device = rns_interface::benshi_kiss::radios::resolve_device_in(storage_dir, &c.device)
+        .map_err(|e| format!("BenshiKISS: {e}"))?;
+    if device != c.device.trim() {
+        tracing::info!(
+            "BenshiKISSInterface[{}]: using saved radio {device}",
+            c.name
+        );
+    }
+    let mut config =
+        rns_interface::benshi_kiss::BenshiKISSConfig::new(&c.name, &device, &c.callsign, c.ssid);
+    config.dst_call = c.destination.clone();
+    config.dst_ssid = c.destination_ssid;
+    config.mode = c.mode;
+    config.wait_for_clear_channel = c.wait_for_clear_channel;
+    config.clear_channel_timeout = c.clear_channel_timeout;
+    config.tx_confirm_timeout = c.tx_confirm_timeout;
+    config.max_frame = c.max_frame_size;
+    config.frame_gap = c.frame_gap;
+    Ok(config)
+}
+
+/// A `BenshiKISSInterface` started at runtime: its interface id and the
+/// radio link's state (searching, connecting, online, faults).
+#[cfg(feature = "ble")]
+pub struct RuntimeBenshiInterface {
+    pub id: u64,
+    pub state: watch::Receiver<rns_interface::benshi_kiss::BenshiLinkState>,
+}
+
+/// Start a `BenshiKISSInterface` at runtime from its config section's
+/// settings (see [`interface_factory::synthesize_interface`]). `device` is
+/// resolved against the saved radios in this instance's storage, so empty or
+/// `default` uses the default radio and a nickname names a saved one.
+/// Stop it with [`teardown_interface`].
+#[cfg(feature = "ble")]
+pub async fn spawn_benshi_kiss_runtime(
+    handle: &ReticulumHandle,
+    config: &interface_factory::BenshiKISSInterfaceConfig,
+) -> Result<RuntimeBenshiInterface, String> {
+    let storage_dir = StoragePaths::from_config_dir(&handle.config_dir).storage_dir;
+    let driver_config = benshi_kiss_driver_config(config, &storage_dir)?;
+    let spawn_permit = ensure_runtime_interface_admission(handle)?;
+    let id = handle
+        .id_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let spawned = rns_interface::benshi_kiss::link::spawn_benshi_kiss_interface(
+        driver_config,
+        id,
+        handle.transport_tx.clone(),
+    )
+    .await
+    .map_err(|e| format!("BenshiKISS spawn failed: {e}"))?;
+    register_interface_handle_with_spawn_permit(
+        &handle.transport_tx,
+        spawned.interface,
+        &handle.interface_controls,
+        &handle.interface_registry,
+        spawn_permit,
+    )
+    .await
+    .map_err(|error| format!("BenshiKISS registration failed: {error}"))?;
+    tracing::info!(name = %config.name, id, "runtime BenshiKISSInterface spawned");
+    Ok(RuntimeBenshiInterface {
+        id,
+        state: spawned.state,
+    })
+}
+
 #[cfg(feature = "ble")]
 pub fn teardown_ble_peer_events() {
     rns_interface::ble_peer::clear_event_dispatcher();
@@ -11383,29 +11556,7 @@ async fn spawn_configured_interface_driver(
         }
         #[cfg(feature = "ble")]
         interface_factory::InterfaceConfig::BenshiKISS(c) => {
-            let device =
-                rns_interface::benshi_kiss::radios::resolve_device_in(storage_dir, &c.device)
-                    .map_err(|e| format!("BenshiKISS: {e}"))?;
-            if device != c.device.trim() {
-                tracing::info!(
-                    "BenshiKISSInterface[{}]: using saved radio {device}",
-                    c.name
-                );
-            }
-            let mut config = rns_interface::benshi_kiss::BenshiKISSConfig::new(
-                &c.name,
-                &device,
-                &c.callsign,
-                c.ssid,
-            );
-            config.dst_call = c.destination.clone();
-            config.dst_ssid = c.destination_ssid;
-            config.mode = c.mode;
-            config.wait_for_clear_channel = c.wait_for_clear_channel;
-            config.clear_channel_timeout = c.clear_channel_timeout;
-            config.tx_confirm_timeout = c.tx_confirm_timeout;
-            config.max_frame = c.max_frame_size;
-            config.frame_gap = c.frame_gap;
+            let config = benshi_kiss_driver_config(c, storage_dir)?;
             rns_interface::benshi_kiss::link::spawn_benshi_kiss_interface(config, id, transport_tx)
                 .await
                 .map(|spawned| vec![spawned.interface.into()])
@@ -14393,6 +14544,35 @@ loglevel = 7
     }
 
     #[tokio::test]
+    async fn traffic_totals_carry_the_link_requests_refused_for_a_low_stamp() {
+        let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(1);
+        let responder = tokio::spawn(async move {
+            let Some(TransportMessage::Rpc {
+                query: TransportQuery::GetTrafficTotals,
+                response_tx,
+            }) = transport_rx.recv().await
+            else {
+                panic!("expected a traffic totals query");
+            };
+            let mut totals = rns_transport::messages::TrafficTotalsRpcEntry::default();
+            totals.announces_dropped_no_stamp = 3;
+            let _ = response_tx.send(TransportQueryResponse::TrafficTotals(totals));
+        });
+        crate::stamp_events::count_link_request_refused();
+        let mut handle = dummy_handle();
+        handle.transport_tx = transport_tx;
+        let Ok(TransportQueryResponse::TrafficTotals(totals)) = handle
+            .query_control_result(TransportQuery::GetTrafficTotals)
+            .await
+        else {
+            panic!("traffic totals");
+        };
+        responder.await.unwrap();
+        assert_eq!(totals.announces_dropped_no_stamp, 3);
+        assert!(totals.link_requests_refused_low_stamp >= 1);
+    }
+
+    #[tokio::test]
     async fn recall_returns_typed_identity_and_metadata() {
         let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(1);
         let identity = Identity::new();
@@ -14791,11 +14971,16 @@ loglevel = 7
             identify: true,
             track_phy_stats: true,
             inbound_reassembly_limit: Some(7),
+            proof_strategy: rns_identity::destination::ProofStrategy::ProveAll,
         };
-        let config = handle
-            .resolve_link_session_config(destination_hash, &options)
-            .await
-            .unwrap();
+        let config = resolve_link_session_config(
+            &handle.transport_tx,
+            destination_hash,
+            &options,
+            Some(&handle),
+        )
+        .await
+        .unwrap();
         assert_eq!(config.destination_hash, destination_hash);
         assert_eq!(config.remote_public_key, remote_public_key);
         assert_eq!(config.hops, 3, "the path's hops, not the announce's");
@@ -14804,6 +14989,10 @@ loglevel = 7
         assert!(config.track_phy_stats);
         assert!(config.identify);
         assert_eq!(config.inbound_reassembly_limit, Some(7));
+        assert_eq!(
+            config.proof_strategy,
+            rns_identity::destination::ProofStrategy::ProveAll
+        );
         responder.await.unwrap();
     }
 
@@ -14878,16 +15067,70 @@ loglevel = 7
 
         let mut handle = dummy_handle();
         handle.transport_tx = transport_tx;
-        let config = handle
-            .resolve_link_session_config(destination_hash, &LinkConnectOptions::default())
-            .await
-            .unwrap();
+        let config = resolve_link_session_config(
+            &handle.transport_tx,
+            destination_hash,
+            &LinkConnectOptions::default(),
+            Some(&handle),
+        )
+        .await
+        .unwrap();
         assert_eq!(config.remote_public_key, remote_public_key);
         assert_eq!(
             config.hops, 2,
             "current authoritative hops must replace stale recalled metadata"
         );
         assert_eq!(config.establishment_timeout, Duration::from_secs_f64(14.5));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_link_config_takes_python_timing_from_the_actor() {
+        let (transport_tx, mut transport_rx) = mpsc::channel::<TransportMessage>(1);
+        let remote_public_key = Identity::new().get_public_key();
+        let destination_hash = [0x46; 16];
+        let responder = tokio::spawn(async move {
+            for first_hop in [Some(2.5), None] {
+                let responses = [
+                    TransportQueryResponse::RecalledDestination(Some({
+                        let mut entry = RecalledDestinationRpcEntry::default();
+                        entry.dest_hash = destination_hash;
+                        entry.public_key = remote_public_key;
+                        entry.hops = 9;
+                        entry
+                    })),
+                    TransportQueryResponse::IntResult(3),
+                    TransportQueryResponse::FloatResult(first_hop),
+                ];
+                for (expected, response) in ["RecallDestination", "HopsTo", "FirstHopTimeout"]
+                    .into_iter()
+                    .zip(responses)
+                {
+                    let Some(TransportMessage::Rpc { query, response_tx }) =
+                        transport_rx.recv().await
+                    else {
+                        panic!("expected {expected} RPC");
+                    };
+                    assert!(format!("{query:?}").starts_with(expected), "{query:?}");
+                    response_tx.send(response).expect("response receiver");
+                }
+            }
+        });
+
+        let options = LinkConnectOptions::default();
+        let config = resolve_link_session_config(&transport_tx, destination_hash, &options, None)
+            .await
+            .unwrap();
+        assert_eq!(config.remote_public_key, remote_public_key);
+        assert_eq!(config.hops, 3, "the path's hops, not the announce's");
+        assert_eq!(config.establishment_timeout, Duration::from_secs_f64(20.5));
+        assert_eq!(config.resource_dir, None);
+
+        // Link.py: an unknown first hop counts as one default per-hop timeout.
+        let config = resolve_link_session_config(&transport_tx, destination_hash, &options, None)
+            .await
+            .unwrap();
+        assert_eq!(config.establishment_timeout, Duration::from_secs(24));
         responder.await.unwrap();
     }
 
@@ -14950,9 +15193,13 @@ loglevel = 7
         let mut handle = dummy_handle();
         handle.transport_tx = transport_tx;
         assert!(matches!(
-            handle
-                .resolve_link_session_config(destination_hash, &LinkConnectOptions::default())
-                .await,
+            resolve_link_session_config(
+                &handle.transport_tx,
+                destination_hash,
+                &LinkConnectOptions::default(),
+                Some(&handle),
+            )
+            .await,
             Err(LinkConnectError::Control(ControlError::ChannelClosed))
         ));
         responder.await.unwrap();
@@ -15531,6 +15778,10 @@ loglevel = 7
             Default::default(),
             options,
         );
+        tx.try_send(TransportMessage::SetStampPolicy {
+            policy: crate::destination_stamper::test_settings::unstamped_policy(),
+        })
+        .unwrap();
         tx.try_send(TransportMessage::SetTransportIdentity {
             identity_hash: handle.transport_identity.hash,
         })
@@ -15668,7 +15919,8 @@ loglevel = 7
                 let mut names = HashSet::new();
                 let mut arrivals = Vec::new();
                 for _ in 0..2 {
-                    let raw = tokio::time::timeout(Duration::from_secs(70), sink.recv())
+                    // Virtual time runs ahead of a loaded machine; only lower bounds are asserted.
+                    let raw = tokio::time::timeout(Duration::from_secs(600), sink.recv())
                         .await
                         .unwrap()
                         .unwrap();
@@ -16249,6 +16501,7 @@ loglevel = 7
                     &interfaces[0],
                     &post_init,
                     true,
+                    true,
                     &rns_transport::stamps::StampPolicy::default(),
                 )
                 .unwrap()
@@ -16273,6 +16526,7 @@ loglevel = 7
                 &config,
                 &interfaces[0],
                 &post_init,
+                true,
                 true,
                 &rns_transport::stamps::StampPolicy::default(),
             )
@@ -16312,6 +16566,7 @@ loglevel = 7
                 &interfaces[0],
                 &post_init,
                 true,
+                true,
                 &rns_transport::stamps::StampPolicy::default(),
             )
             .unwrap()
@@ -16336,6 +16591,7 @@ loglevel = 7
                 &config,
                 &interfaces[0],
                 &post_init,
+                true,
                 true,
                 &rns_transport::stamps::StampPolicy::default(),
             )
@@ -16385,6 +16641,7 @@ loglevel = 7
             &interfaces[0],
             &post_init,
             true,
+            true,
             &rns_transport::stamps::StampPolicy::default(),
         )
         .unwrap()
@@ -16418,6 +16675,7 @@ loglevel = 7
                 &config,
                 &interfaces[0],
                 &post_init,
+                true,
                 true,
                 &rns_transport::stamps::StampPolicy::default(),
             )
@@ -16524,7 +16782,7 @@ loglevel = 7
         };
         let mut config = ReticulumConfig::default();
         for admitted in [
-            record("BackboneInterface", Some("RNS"), Some("1.6.0")),
+            record("BackboneInterface", Some("RNS"), Some("1.6.1")),
             record(
                 "BackboneInterface",
                 Some("rsRNS"),
@@ -16539,8 +16797,8 @@ loglevel = 7
         }
         for rejected in [
             record("TCPServerInterface", Some("RNS"), Some("1.5.5")),
-            record("BackboneInterface", Some("RNS"), Some("1.5.6")),
-            record("BackboneInterface", Some("rsRNS"), Some("1.4.0")),
+            record("BackboneInterface", Some("RNS"), Some("1.6.0")),
+            record("BackboneInterface", Some("rsRNS"), Some("1.5.5")),
             record("BackboneInterface", Some("MeshChatX"), Some("9.9.9")),
             record("BackboneInterface", None, None),
         ] {
@@ -16687,7 +16945,7 @@ loglevel = 7
                      discoverable = yes\n";
         let config = Config::parse(input).unwrap();
         let mut interfaces = synthesize_interfaces(&config, None).unwrap();
-        apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
+        apply_discovery_mode_autocorrect(&config, &mut interfaces[0], true);
         match &interfaces[0] {
             interface_factory::InterfaceConfig::TcpServer(c) => {
                 assert_eq!(c.mode, InterfaceMode::Gateway);
@@ -16705,7 +16963,7 @@ loglevel = 7
                          ignore_config_warnings = yes\n";
         let config = Config::parse(opted_out).unwrap();
         let mut interfaces = synthesize_interfaces(&config, None).unwrap();
-        apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
+        apply_discovery_mode_autocorrect(&config, &mut interfaces[0], true);
         match &interfaces[0] {
             interface_factory::InterfaceConfig::TcpServer(c) => {
                 assert_eq!(c.mode, InterfaceMode::Full, "opt-out keeps configured mode");
@@ -16887,7 +17145,7 @@ egress_control = Yes
         // discovery mode and must not be auto-corrected.
         let config = Config::parse(&format!("{base}discoverable = yes\n")).unwrap();
         let mut interfaces = synthesize_interfaces(&config, None).unwrap();
-        apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
+        apply_discovery_mode_autocorrect(&config, &mut interfaces[0], true);
         assert_eq!(
             *interface_config_mode_mut(&mut interfaces[0]),
             rns_interface::traits::InterfaceMode::Internal
@@ -16898,7 +17156,7 @@ egress_control = Yes
         ))
         .unwrap();
         let mut interfaces = synthesize_interfaces(&config, None).unwrap();
-        apply_discovery_mode_autocorrect(&config, &mut interfaces[0]);
+        apply_discovery_mode_autocorrect(&config, &mut interfaces[0], true);
         assert_eq!(
             *interface_config_mode_mut(&mut interfaces[0]),
             rns_interface::traits::InterfaceMode::Internal
@@ -18452,6 +18710,7 @@ egress_control = Yes
         let mut policy = rns_transport::stamps::StampPolicy {
             stamp_prs: true,
             stamps_enforced: true,
+            lr_stamps_enforced: false,
             ..Default::default()
         };
         apply_stamps_section(&mut policy, config.section("stamps").unwrap()).unwrap();
@@ -19164,6 +19423,7 @@ txpower = 17
     #[cfg(feature = "rnode-tcp")]
     #[tokio::test]
     async fn rnode_hardware_failure_stops_the_runtime_when_panic_on_interface_error_is_set() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (handle, shutdown, dir) = init_with_faulting_rnode("Yes").await;
 
         tokio::time::timeout(Duration::from_secs(5), shutdown.wait())
@@ -19177,6 +19437,7 @@ txpower = 17
     #[cfg(feature = "rnode-tcp")]
     #[tokio::test]
     async fn rnode_hardware_failure_only_reconnects_without_panic_on_interface_error() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use rns_interface::rnode::RNodeRuntimePhase;
 
         let (handle, shutdown, dir) = init_with_faulting_rnode("No").await;
