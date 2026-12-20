@@ -28,7 +28,11 @@ use crate::resource_source::{
 use crate::resource_spool::ResourceSpool;
 use bytes::Bytes;
 use rns_identity::destination::ProofStrategy;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::link_session::{
+    LinkSessionResourceError, LinkSessionResourceReceipt, PacketDeliveryOutcome,
+};
 
 use rns_crypto::ed25519::Ed25519PrivateKey;
 use rns_crypto::sha::truncated_hash;
@@ -56,6 +60,8 @@ use rns_transport::messages::{
 };
 
 const MAX_PENDING_DESTINATION_ANNOUNCES: usize = 256;
+/// How long an announce asked for in its predecessor's second waits (Destination.py).
+const TIMEBASE_DEFER: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Link proofs and Resource control packets are emitted after local protocol
 /// state has already advanced. Retain a bounded ordered tail when transport
 /// ingress is momentarily full so the peer is not left waiting for evidence
@@ -256,6 +262,8 @@ struct ActiveLink {
     /// Files of inbound Resources above the in-memory limit, keyed by logical
     /// hash. Dropping an entry removes its partial file.
     inbound_spools: HashMap<[u8; 32], ResourceSpool>,
+    /// The Link's packet callback, moved onto its own thread at the first packet.
+    packet_delivery: Option<crate::link_packet_delivery::PacketDelivery>,
 }
 
 struct PendingResponderEndpointBind {
@@ -644,6 +652,31 @@ pub enum LinkManagerCommand {
         auto_compress: bool,
         result_tx: Option<oneshot::Sender<Result<LinkPayloadSendReceipt, LinkSendError>>>,
     },
+    /// Python `Packet(link, data).send()` with its receipt: `outcome`
+    /// gets the delivery, as [`crate::link_session::PacketDeliveryReceipt`]
+    /// reports it, once the proof arrives or the Link's proof timeout passes.
+    SendLinkPacketWithReceipt {
+        link_id: [u8; 16],
+        payload: Vec<u8>,
+        outcome: oneshot::Sender<PacketDeliveryOutcome>,
+        result_tx: oneshot::Sender<Result<LinkPacketSendReceipt, LinkSendError>>,
+    },
+    /// Python `RNS.Resource(data, link, ...)` with its callback: `conclusion`
+    /// gets the Resource's end and `progress` its progress in `[0.0, 1.0]`.
+    /// `options` carries compression, metadata and the application flag.
+    SendLinkResourceWithReceipt {
+        link_id: [u8; 16],
+        payload: Vec<u8>,
+        options: ResourceOptions,
+        progress: watch::Sender<f64>,
+        conclusion: oneshot::Sender<Result<LinkSessionResourceReceipt, LinkSessionResourceError>>,
+        result_tx: oneshot::Sender<Result<LinkResourceSendReceipt, LinkSendError>>,
+    },
+    /// Python `link.no_data_for()`, `None` for an unknown Link.
+    LinkNoDataFor {
+        link_id: [u8; 16],
+        result_tx: oneshot::Sender<Option<std::time::Duration>>,
+    },
     CancelLinkResource {
         link_id: [u8; 16],
         resource_id: [u8; 32],
@@ -1011,9 +1044,124 @@ struct ResourceTransferStart {
     data: Vec<u8>,
     metadata: Option<Vec<u8>>,
     auto_compress: bool,
+    app_flag: bool,
     request_id: Option<Vec<u8>>,
     is_response: bool,
     allow_handshake: bool,
+}
+
+/// An outbound Resource sent with its own conclusion, as the callback of a
+/// Python `RNS.Resource`.
+struct TrackedOutboundResource {
+    data_size: usize,
+    total_segments: usize,
+    transfer_size: usize,
+    last_segment_hash: [u8; 32],
+    progress: watch::Sender<f64>,
+    conclusion: oneshot::Sender<Result<LinkSessionResourceReceipt, LinkSessionResourceError>>,
+}
+
+type TrackedOutboundResources = HashMap<([u8; 16], [u8; 32]), TrackedOutboundResource>;
+
+/// Every Resource lifecycle event passes here, so tracked Resources conclude
+/// with the event that concludes them.
+#[derive(Default)]
+struct ResourceEvents {
+    tx: Option<mpsc::Sender<LinkResourceEvent>>,
+    tracked: std::sync::Mutex<TrackedOutboundResources>,
+}
+
+impl ResourceEvents {
+    fn tracked(&self) -> std::sync::MutexGuard<'_, TrackedOutboundResources> {
+        self.tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn track(&self, link_id: [u8; 16], resource_id: [u8; 32], tracked: TrackedOutboundResource) {
+        self.tracked().insert((link_id, resource_id), tracked);
+    }
+
+    fn segment_proved(
+        &self,
+        link_id: [u8; 16],
+        resource_id: [u8; 32],
+        segment_hash: [u8; 32],
+        transfer_size: usize,
+    ) {
+        if let Some(tracked) = self.tracked().get_mut(&(link_id, resource_id)) {
+            tracked.transfer_size = tracked.transfer_size.saturating_add(transfer_size);
+            tracked.last_segment_hash = segment_hash;
+        }
+    }
+
+    fn observe(&self, event: &LinkResourceEvent) {
+        match event {
+            LinkResourceEvent::Progress {
+                link_id,
+                resource_id,
+                direction: LinkResourceDirection::Outbound,
+                transferred,
+                total,
+            } => {
+                if let Some(tracked) = self.tracked().get(&(*link_id, *resource_id)) {
+                    let progress = if *total == 0 {
+                        1.0
+                    } else {
+                        (*transferred as f64 / *total as f64).clamp(0.0, 1.0)
+                    };
+                    tracked.progress.send_replace(progress);
+                }
+            }
+            LinkResourceEvent::Concluded {
+                link_id,
+                resource_id,
+                direction: LinkResourceDirection::Outbound,
+                conclusion,
+            } => {
+                let Some(tracked) = self.tracked().remove(&(*link_id, *resource_id)) else {
+                    return;
+                };
+                let result = match conclusion {
+                    LinkResourceConclusion::Complete => {
+                        tracked.progress.send_replace(1.0);
+                        Ok(LinkSessionResourceReceipt {
+                            link_id: *link_id,
+                            resource_id: *resource_id,
+                            last_segment_hash: tracked.last_segment_hash,
+                            data_size: tracked.data_size,
+                            total_segments: tracked.total_segments,
+                            transfer_size: tracked.transfer_size,
+                        })
+                    }
+                    LinkResourceConclusion::Cancelled => Err(LinkSessionResourceError::Cancelled),
+                    LinkResourceConclusion::Rejected => Err(LinkSessionResourceError::Rejected),
+                    LinkResourceConclusion::Failed(reason) => {
+                        Err(LinkSessionResourceError::Failed(reason.clone()))
+                    }
+                };
+                let _ = tracked.conclusion.send(result);
+            }
+            _ => {}
+        }
+    }
+
+    /// A closed Link concludes whatever it still carried.
+    fn link_closed(&self, link_id: [u8; 16], reason: &str) {
+        let mut tracked = self.tracked();
+        let closed: Vec<_> = tracked
+            .keys()
+            .filter(|(owner, _)| *owner == link_id)
+            .copied()
+            .collect();
+        for key in closed {
+            if let Some(resource) = tracked.remove(&key) {
+                let _ = resource
+                    .conclusion
+                    .send(Err(LinkSessionResourceError::Failed(reason.to_string())));
+            }
+        }
+    }
 }
 
 struct ParkedAnnounce {
@@ -1047,6 +1195,13 @@ pub struct LinkManager {
     pending_destination_announces: VecDeque<TransportMessage>,
     /// Announces parked while the destination stamp is generated.
     destination_stamps: crate::destination_stamper::DestinationStamps<ParkedAnnounce>,
+    /// Python `Destination.announce_timebase`: the second the latest announce was built.
+    announce_timebase: u64,
+    /// Python `timebase_deferred_waiting`: one announce asked for in that same second waits
+    /// [`TIMEBASE_DEFER`]; another while it waits is dropped.
+    deferred_announce: Option<(std::time::Instant, ParkedAnnounce)>,
+    /// The deferred announce is being sent; it still counts as waiting.
+    releasing_deferred_announce: bool,
     pending_link_control: VecDeque<TransportMessage>,
     pending_endpoint_sends: Vec<crate::link_endpoint::PendingLinkEndpointSend>,
     pending_endpoint_cleanups: Vec<PendingResponderEndpointCleanup>,
@@ -1125,8 +1280,11 @@ pub struct LinkManager {
     /// Unbounded because a validated terminal event must not be discarded after
     /// the network has already acknowledged delivery.
     destination_delivery_proof_tx: Option<mpsc::UnboundedSender<DestinationDeliveryProof>>,
-    /// Unified inbound/outbound Resource lifecycle.
-    resource_event_tx: Option<mpsc::Sender<LinkResourceEvent>>,
+    /// Unified inbound/outbound Resource lifecycle, and the receipts of
+    /// Resources sent with their own conclusion.
+    resource_events: ResourceEvents,
+    /// Receipts of packets sent with their own conclusion (Transport.receipts).
+    packet_receipts: crate::link_session::PendingProofs,
     /// Ordered non-progress accounting stream for owners that cannot tolerate
     /// capacity loss.
     accounting_event_tx: Option<mpsc::UnboundedSender<LinkManagerAccountingEvent>>,
@@ -1193,6 +1351,9 @@ impl LinkManager {
             event_rx,
             pending_destination_announces: VecDeque::new(),
             destination_stamps: crate::destination_stamper::DestinationStamps::new(),
+            announce_timebase: 0,
+            deferred_announce: None,
+            releasing_deferred_announce: false,
             pending_link_control: VecDeque::new(),
             pending_endpoint_sends: Vec::new(),
             pending_endpoint_cleanups: Vec::new(),
@@ -1237,7 +1398,8 @@ impl LinkManager {
             outbound_resource_proof_tx: None,
             pending_legacy_terminal_events: VecDeque::new(),
             destination_delivery_proof_tx: None,
-            resource_event_tx: None,
+            resource_events: ResourceEvents::default(),
+            packet_receipts: crate::link_session::PendingProofs::default(),
             accounting_event_tx: None,
             outbound_resource_waits: HashMap::new(),
             channel_message_tx: None,
@@ -1299,6 +1461,9 @@ impl LinkManager {
             event_rx,
             pending_destination_announces: VecDeque::new(),
             destination_stamps: crate::destination_stamper::DestinationStamps::new(),
+            announce_timebase: 0,
+            deferred_announce: None,
+            releasing_deferred_announce: false,
             pending_link_control: VecDeque::new(),
             pending_endpoint_sends: Vec::new(),
             pending_endpoint_cleanups: Vec::new(),
@@ -1343,7 +1508,8 @@ impl LinkManager {
             outbound_resource_proof_tx: None,
             pending_legacy_terminal_events: VecDeque::new(),
             destination_delivery_proof_tx: None,
-            resource_event_tx: None,
+            resource_events: ResourceEvents::default(),
+            packet_receipts: crate::link_session::PendingProofs::default(),
             accounting_event_tx: None,
             outbound_resource_waits: HashMap::new(),
             channel_message_tx: None,
@@ -1504,6 +1670,7 @@ impl LinkManager {
     /// Manual event loops should call this regularly (the built-in loops target
     /// one second); a blocked callback delays timer work.
     pub fn tick(&mut self) {
+        self.packet_receipts.poll(std::time::Instant::now());
         self.activate_queued_outbound_resources();
         self.poll_link_endpoints();
         self.flush_pending_link_control();
@@ -1590,6 +1757,7 @@ impl LinkManager {
             self.poll_link_endpoints();
             self.flush_pending_link_control();
             self.flush_pending_destination_announces();
+            self.release_deferred_announce();
             self.flush_pending_legacy_terminal_notifications();
             while let Ok(command) = command_rx.try_recv() {
                 if !self.handle_command(command) {
@@ -1619,7 +1787,11 @@ impl LinkManager {
             let wake_at = if self.has_polled_endpoint_work() {
                 std::time::Instant::now() + std::time::Duration::from_millis(10)
             } else {
-                (last_tick + std::time::Duration::from_secs(1)).min(self.inbound_packet_deadline())
+                let next = (last_tick + std::time::Duration::from_secs(1))
+                    .min(self.inbound_packet_deadline());
+                self.deferred_announce
+                    .as_ref()
+                    .map_or(next, |(due, _)| next.min(*due))
             };
             tokio::select! {
                 outcome = self.destination_stamps.recv() => { self.on_destination_stamp(outcome); }
@@ -1775,18 +1947,31 @@ impl LinkManager {
             active.link.record_tx(proof.len());
         }
         // Delivery is independent of signing/staging success.
-        if let Some(callback) = &active.link.packet_callback {
-            callback(&plaintext);
+        if active.packet_delivery.is_none()
+            && let Some(callback) = active.link.packet_callback.take()
+        {
+            match crate::link_packet_delivery::PacketDelivery::spawn(callback) {
+                Ok(delivery) => active.packet_delivery = Some(delivery),
+                Err(error) => tracing::error!(%error, "cannot start the link packet callback"),
+            }
+        }
+        if let Some(delivery) = &active.packet_delivery {
+            delivery.push(plaintext.clone());
         }
         if let Some(tx) = &self.inbound_link_packet_tx {
-            let _ = tx.try_send(InboundLinkPacket::new(
-                plaintext,
-                link_id,
-                self.destination_hash,
-                packet_hash,
-                role,
-                None,
-            ));
+            if tx
+                .try_send(InboundLinkPacket::new(
+                    plaintext,
+                    link_id,
+                    self.destination_hash,
+                    packet_hash,
+                    role,
+                    None,
+                ))
+                .is_err()
+            {
+                self.inbound_packet_overloads = self.inbound_packet_overloads.saturating_add(1);
+            }
         } else if let Some(tx) = &self.link_packet_tx {
             let _ = tx.send((plaintext, link_id));
         }
@@ -2639,6 +2824,59 @@ impl LinkManager {
                 }
                 true
             }
+            LinkManagerCommand::SendLinkPacketWithReceipt {
+                link_id,
+                payload,
+                outcome,
+                result_tx,
+            } => {
+                if result_tx.is_closed() {
+                    return true;
+                }
+                let result = self.send_link_packet(&link_id, &payload);
+                if let Ok(receipt) = &result
+                    && let Some(active) = self.active_links.get(&link_id)
+                {
+                    let now = std::time::Instant::now();
+                    self.packet_receipts.insert(
+                        receipt.packet_hash,
+                        now,
+                        active.link.packet_proof_timeout(),
+                    );
+                    self.packet_receipts.track(&receipt.packet_hash, outcome);
+                }
+                if let Err(Ok(receipt)) = result_tx.send(result) {
+                    self.cancel_unadmitted_packet(&receipt);
+                }
+                true
+            }
+            LinkManagerCommand::SendLinkResourceWithReceipt {
+                link_id,
+                payload,
+                options,
+                progress,
+                conclusion,
+                result_tx,
+            } => {
+                let result = self
+                    .send_tracked_link_resource(&link_id, payload, options, progress, conclusion);
+                if let Err(Ok(receipt)) = result_tx.send(result) {
+                    self.cancel_link_resource(
+                        &receipt.link_id,
+                        &receipt.resource_hash,
+                        LinkResourceDirection::Outbound,
+                    );
+                }
+                true
+            }
+            LinkManagerCommand::LinkNoDataFor { link_id, result_tx } => {
+                let _ = result_tx.send(
+                    self.active_links
+                        .get(&link_id)
+                        .map(|active| active.link.no_data_for()),
+                );
+                true
+            }
             LinkManagerCommand::CancelLinkResource {
                 link_id,
                 resource_id,
@@ -2893,6 +3131,37 @@ impl LinkManager {
         }
     }
 
+    /// Send the deferred announce once its wait is over. While it is sent it
+    /// still counts as waiting, so a clock that moved back drops it (Destination.py).
+    fn release_deferred_announce(&mut self) {
+        if self
+            .deferred_announce
+            .as_ref()
+            .is_none_or(|(due, _)| std::time::Instant::now() < *due)
+        {
+            return;
+        }
+        let Some((_, parked)) = self.deferred_announce.take() else {
+            return;
+        };
+        self.releasing_deferred_announce = true;
+        let _ = self.send_destination_announce(
+            parked.request,
+            parked.app_data.as_deref(),
+            parked.ratchet.as_ref(),
+        );
+        self.releasing_deferred_announce = false;
+    }
+
+    /// Python `Link.inbound_dropped`: packets the Link's packet callback did not
+    /// take in time (the oldest goes once 2048 wait).
+    pub fn inbound_packets_dropped(&self, link_id: &[u8; 16]) -> u64 {
+        self.active_links
+            .get(link_id)
+            .and_then(|active| active.packet_delivery.as_ref())
+            .map_or(0, crate::link_packet_delivery::PacketDelivery::dropped)
+    }
+
     fn send_destination_announce(
         &mut self,
         request: AnnounceRequest,
@@ -2925,6 +3194,23 @@ impl LinkManager {
             request,
         };
         let path_response = parked.request.path_response;
+        // Destination.announce (1.6.2): receivers ignore a second announce from
+        // the same second, so it waits once and any further one is dropped.
+        if !path_response && unix_now() as u64 <= self.announce_timebase {
+            if self.deferred_announce.is_some() || self.releasing_deferred_announce {
+                tracing::warn!(
+                    app_name = %parked.request.app_name,
+                    "timebase-equivalent announce with one already deferred, dropping"
+                );
+            } else {
+                tracing::debug!(
+                    app_name = %parked.request.app_name,
+                    "timebase-equivalent announce, deferring"
+                );
+                self.deferred_announce = Some((std::time::Instant::now() + TIMEBASE_DEFER, parked));
+            }
+            return Ok(());
+        }
         match self
             .destination_stamps
             .admit(destination, identity, path_response, parked)
@@ -2994,6 +3280,7 @@ impl LinkManager {
         }
         let announce_ratchet = managed_ratchet.as_ref().or(ratchet);
         let now = unix_now();
+        self.announce_timebase = now as u64;
         let raw = destination.announce_packet_with_ext_at(
             identity,
             app_data,
@@ -3516,6 +3803,7 @@ impl LinkManager {
                     cost,
                     "link request rejected — insufficient link request stamp value"
                 );
+                crate::stamp_events::count_link_request_refused();
                 return;
             }
         }
@@ -3637,6 +3925,7 @@ impl LinkManager {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -4129,7 +4418,7 @@ impl LinkManager {
                                     active,
                                     &mut self.active_inbound_lifecycles,
                                     &mut self.pending_inbound_request_resources,
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     link_id,
                                     resource_id,
@@ -4171,7 +4460,7 @@ impl LinkManager {
                                     active,
                                     &mut self.active_inbound_lifecycles,
                                     &mut self.pending_inbound_request_resources,
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     link_id,
                                     old_resource_id,
@@ -4203,7 +4492,7 @@ impl LinkManager {
                                         active,
                                         &mut self.active_inbound_lifecycles,
                                         &mut self.pending_inbound_request_resources,
-                                        &self.resource_event_tx,
+                                        &self.resource_events,
                                         &self.accounting_event_tx,
                                         link_id,
                                         resource_id,
@@ -4221,7 +4510,7 @@ impl LinkManager {
                                     active,
                                     &mut self.active_inbound_lifecycles,
                                     &mut self.pending_inbound_request_resources,
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     link_id,
                                     resource_id,
@@ -4247,7 +4536,7 @@ impl LinkManager {
                                         active,
                                         &mut self.active_inbound_lifecycles,
                                         &mut self.pending_inbound_request_resources,
-                                        &self.resource_event_tx,
+                                        &self.resource_events,
                                         &self.accounting_event_tx,
                                         link_id,
                                         resource_id,
@@ -4275,7 +4564,7 @@ impl LinkManager {
                                     active,
                                     &mut self.active_inbound_lifecycles,
                                     &mut self.pending_inbound_request_resources,
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     link_id,
                                     resource_id,
@@ -4303,7 +4592,7 @@ impl LinkManager {
                                         active,
                                         &mut self.active_inbound_lifecycles,
                                         &mut self.pending_inbound_request_resources,
-                                        &self.resource_event_tx,
+                                        &self.resource_events,
                                         &self.accounting_event_tx,
                                         link_id,
                                         resource_id,
@@ -4351,7 +4640,7 @@ impl LinkManager {
                                     active,
                                     &mut self.active_inbound_lifecycles,
                                     &mut self.pending_inbound_request_resources,
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     link_id,
                                     resource_id,
@@ -4409,7 +4698,7 @@ impl LinkManager {
                                         active,
                                         &mut self.active_inbound_lifecycles,
                                         &mut self.pending_inbound_request_resources,
-                                        &self.resource_event_tx,
+                                        &self.resource_events,
                                         &self.accounting_event_tx,
                                         link_id,
                                         resource_id,
@@ -4472,7 +4761,7 @@ impl LinkManager {
                                                     active,
                                                     &mut self.active_inbound_lifecycles,
                                                     &mut self.pending_inbound_request_resources,
-                                                    &self.resource_event_tx,
+                                                    &self.resource_events,
                                                     &self.accounting_event_tx,
                                                     link_id,
                                                     resource_id,
@@ -4502,7 +4791,7 @@ impl LinkManager {
                                     self.pending_inbound_request_resources.insert(lifecycle_key);
                                 }
                                 Self::emit_resource_event(
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     LinkResourceEvent::Started {
                                         link_id,
@@ -4530,7 +4819,7 @@ impl LinkManager {
                                     active,
                                     &mut self.active_inbound_lifecycles,
                                     &mut self.pending_inbound_request_resources,
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     link_id,
                                     resource_id,
@@ -4636,7 +4925,7 @@ impl LinkManager {
 
                         if let Some(resource_hash) = progressed_rh {
                             Self::emit_inbound_resource_progress(
-                                &self.resource_event_tx,
+                                &self.resource_events,
                                 &self.accounting_event_tx,
                                 active,
                                 link_id,
@@ -4732,7 +5021,7 @@ impl LinkManager {
                                             active,
                                             &mut self.active_inbound_lifecycles,
                                             &mut self.pending_inbound_request_resources,
-                                            &self.resource_event_tx,
+                                            &self.resource_events,
                                             &self.accounting_event_tx,
                                             link_id,
                                             resource_id,
@@ -4759,7 +5048,7 @@ impl LinkManager {
                                                         active,
                                                         &mut self.active_inbound_lifecycles,
                                                         &mut self.pending_inbound_request_resources,
-                                                        &self.resource_event_tx,
+                                                        &self.resource_events,
                                                         &self.accounting_event_tx,
                                                         link_id,
                                                         resource_id,
@@ -4794,7 +5083,7 @@ impl LinkManager {
                                             active,
                                             &mut self.active_inbound_lifecycles,
                                             &mut self.pending_inbound_request_resources,
-                                            &self.resource_event_tx,
+                                            &self.resource_events,
                                             &self.accounting_event_tx,
                                             link_id,
                                             resource_id,
@@ -4892,7 +5181,7 @@ impl LinkManager {
                                                         );
                                                     }
                                                     Self::emit_resource_event(
-                                                        &self.resource_event_tx,
+                                                        &self.resource_events,
                                                         &self.accounting_event_tx,
                                                         LinkResourceEvent::Concluded {
                                                             link_id,
@@ -4938,7 +5227,7 @@ impl LinkManager {
                                                     active,
                                                     &mut self.active_inbound_lifecycles,
                                                     &mut self.pending_inbound_request_resources,
-                                                    &self.resource_event_tx,
+                                                    &self.resource_events,
                                                     &self.accounting_event_tx,
                                                     link_id,
                                                     route.original_hash,
@@ -4998,7 +5287,7 @@ impl LinkManager {
                                                 );
                                             }
                                             Self::emit_resource_event(
-                                                &self.resource_event_tx,
+                                                &self.resource_events,
                                                 &self.accounting_event_tx,
                                                 LinkResourceEvent::Concluded {
                                                     link_id,
@@ -5035,7 +5324,7 @@ impl LinkManager {
                                         active,
                                         &mut self.active_inbound_lifecycles,
                                         &mut self.pending_inbound_request_resources,
-                                        &self.resource_event_tx,
+                                        &self.resource_events,
                                         &self.accounting_event_tx,
                                         link_id,
                                         resource_id,
@@ -5121,7 +5410,7 @@ impl LinkManager {
                             }
                             if progressed {
                                 Self::emit_outbound_resource_progress(
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     active,
                                     link_id,
@@ -5174,7 +5463,7 @@ impl LinkManager {
                                 active,
                                 &mut self.active_inbound_lifecycles,
                                 &mut self.pending_inbound_request_resources,
-                                &self.resource_event_tx,
+                                &self.resource_events,
                                 &self.accounting_event_tx,
                                 link_id,
                                 resource_id,
@@ -5211,7 +5500,7 @@ impl LinkManager {
                                 "RESOURCE_RCL — outbound transfer rejected"
                             );
                             Self::emit_resource_event(
-                                &self.resource_event_tx,
+                                &self.resource_events,
                                 &self.accounting_event_tx,
                                 LinkResourceEvent::Concluded {
                                     link_id,
@@ -5255,7 +5544,7 @@ impl LinkManager {
                                 active,
                                 &mut self.active_inbound_lifecycles,
                                 &mut self.pending_inbound_request_resources,
-                                &self.resource_event_tx,
+                                &self.resource_events,
                                 &self.accounting_event_tx,
                                 link_id,
                                 resource_id,
@@ -5284,7 +5573,14 @@ impl LinkManager {
                             .get_mut(&rh)
                             .is_some_and(|transfer| transfer.handle_proof(data));
                         if complete {
-                            active.outbound_resources.remove(&rh);
+                            if let Some(transfer) = active.outbound_resources.remove(&rh) {
+                                self.resource_events.segment_proved(
+                                    link_id,
+                                    queue_key.unwrap_or(rh),
+                                    rh,
+                                    transfer.resource.total_size,
+                                );
+                            }
                             let mut started_next_segment = false;
                             let mut next_segment_failed = false;
                             let completed_resource_hash = queue_key.unwrap_or(rh);
@@ -5359,7 +5655,7 @@ impl LinkManager {
                                     next_segment_failed = true;
                                     active.outbound_split_queues.remove(&key);
                                     Self::emit_resource_event(
-                                        &self.resource_event_tx,
+                                        &self.resource_events,
                                         &self.accounting_event_tx,
                                         LinkResourceEvent::Concluded {
                                             link_id,
@@ -5382,7 +5678,7 @@ impl LinkManager {
                                     }),
                                 );
                                 Self::emit_resource_event(
-                                    &self.resource_event_tx,
+                                    &self.resource_events,
                                     &self.accounting_event_tx,
                                     LinkResourceEvent::Concluded {
                                         link_id,
@@ -5578,7 +5874,7 @@ impl LinkManager {
                             active,
                             &mut self.active_inbound_lifecycles,
                             &mut self.pending_inbound_request_resources,
-                            &self.resource_event_tx,
+                            &self.resource_events,
                             &self.accounting_event_tx,
                             *link_id,
                             resource_id,
@@ -5627,7 +5923,7 @@ impl LinkManager {
                     active,
                     &mut self.active_inbound_lifecycles,
                     &mut self.pending_inbound_request_resources,
-                    &self.resource_event_tx,
+                    &self.resource_events,
                     &self.accounting_event_tx,
                     *link_id,
                     resource_id,
@@ -5686,7 +5982,7 @@ impl LinkManager {
                             active.outbound_split_queues.remove(&resource_id);
                             active.link.untrack_resource(&resource_hash);
                             Self::emit_resource_event(
-                                &self.resource_event_tx,
+                                &self.resource_events,
                                 &self.accounting_event_tx,
                                 LinkResourceEvent::Concluded {
                                     link_id: *link_id,
@@ -5954,7 +6250,7 @@ impl LinkManager {
                 &mut active,
                 &mut self.active_inbound_lifecycles,
                 &mut self.pending_inbound_request_resources,
-                &self.resource_event_tx,
+                &self.resource_events,
                 &self.accounting_event_tx,
                 link_id,
                 resource_id,
@@ -5963,7 +6259,7 @@ impl LinkManager {
         }
         for resource_id in outbound_resource_ids {
             Self::emit_resource_event(
-                &self.resource_event_tx,
+                &self.resource_events,
                 &self.accounting_event_tx,
                 LinkResourceEvent::Concluded {
                     link_id,
@@ -5973,6 +6269,7 @@ impl LinkManager {
                 },
             );
         }
+        self.resource_events.link_closed(link_id, &failure);
 
         // User callbacks run only after the lossless accounting boundary has
         // claimed every Resource, so a callback panic cannot orphan capacity.
@@ -6223,7 +6520,7 @@ impl LinkManager {
     }
 
     fn emit_resource_event(
-        resource_event_tx: &Option<mpsc::Sender<LinkResourceEvent>>,
+        resource_events: &ResourceEvents,
         accounting_event_tx: &Option<mpsc::UnboundedSender<LinkManagerAccountingEvent>>,
         event: LinkResourceEvent,
     ) {
@@ -6235,7 +6532,8 @@ impl LinkManager {
         {
             tracing::debug!("Link accounting event receiver is closed");
         }
-        if let Some(tx) = resource_event_tx {
+        resource_events.observe(&event);
+        if let Some(tx) = &resource_events.tx {
             let _ = tx.try_send(event);
         }
     }
@@ -6325,7 +6623,7 @@ impl LinkManager {
     }
 
     fn emit_inbound_resource_progress(
-        resource_event_tx: &Option<mpsc::Sender<LinkResourceEvent>>,
+        resource_events: &ResourceEvents,
         accounting_event_tx: &Option<mpsc::UnboundedSender<LinkManagerAccountingEvent>>,
         active: &ActiveLink,
         link_id: [u8; 16],
@@ -6341,7 +6639,7 @@ impl LinkManager {
             / total_segments.max(1) as f64)
             .clamp(0.0, 1.0);
         Self::emit_resource_event(
-            resource_event_tx,
+            resource_events,
             accounting_event_tx,
             LinkResourceEvent::Progress {
                 link_id,
@@ -6354,7 +6652,7 @@ impl LinkManager {
     }
 
     fn emit_outbound_resource_progress(
-        resource_event_tx: &Option<mpsc::Sender<LinkResourceEvent>>,
+        resource_events: &ResourceEvents,
         accounting_event_tx: &Option<mpsc::UnboundedSender<LinkManagerAccountingEvent>>,
         active: &ActiveLink,
         link_id: [u8; 16],
@@ -6370,7 +6668,7 @@ impl LinkManager {
             / total_segments.max(1) as f64)
             .clamp(0.0, 1.0);
         Self::emit_resource_event(
-            resource_event_tx,
+            resource_events,
             accounting_event_tx,
             LinkResourceEvent::Progress {
                 link_id,
@@ -6462,7 +6760,7 @@ impl LinkManager {
         active: &mut ActiveLink,
         active_inbound_lifecycles: &mut HashMap<([u8; 16], [u8; 32]), InboundResourceLifecycle>,
         pending_inbound_request_resources: &mut HashSet<([u8; 16], [u8; 32])>,
-        resource_event_tx: &Option<mpsc::Sender<LinkResourceEvent>>,
+        resource_events: &ResourceEvents,
         accounting_event_tx: &Option<mpsc::UnboundedSender<LinkManagerAccountingEvent>>,
         link_id: [u8; 16],
         resource_id: [u8; 32],
@@ -6480,7 +6778,7 @@ impl LinkManager {
             return false;
         }
         Self::emit_resource_event(
-            resource_event_tx,
+            resource_events,
             accounting_event_tx,
             LinkResourceEvent::Concluded {
                 link_id,
@@ -6500,7 +6798,7 @@ impl LinkManager {
         active: &mut ActiveLink,
         active_inbound_lifecycles: &mut HashMap<([u8; 16], [u8; 32]), InboundResourceLifecycle>,
         pending_inbound_request_resources: &mut HashSet<([u8; 16], [u8; 32])>,
-        resource_event_tx: &Option<mpsc::Sender<LinkResourceEvent>>,
+        resource_events: &ResourceEvents,
         accounting_event_tx: &Option<mpsc::UnboundedSender<LinkManagerAccountingEvent>>,
         link_id: [u8; 16],
         resource_id: [u8; 32],
@@ -6521,7 +6819,7 @@ impl LinkManager {
             active,
             active_inbound_lifecycles,
             pending_inbound_request_resources,
-            resource_event_tx,
+            resource_events,
             accounting_event_tx,
             link_id,
             resource_id,
@@ -6721,6 +7019,8 @@ impl LinkManager {
             );
         }
         if !matched_channel_sequence {
+            self.packet_receipts
+                .remove(&packet_hash, std::time::Instant::now());
             let proof = LinkPacketProof {
                 link_id,
                 packet_hash,
@@ -7030,6 +7330,7 @@ impl LinkManager {
             let options = ResourceOptions {
                 auto_compress,
                 metadata,
+                ..ResourceOptions::default()
             };
             sent &= self.start_streamed_resource(link_id, request_id, lease, move || {
                 PreparedResourceSource::prepare(source, options)
@@ -7187,7 +7488,7 @@ impl LinkManager {
             return warn("could not retain the Resource advertisement");
         }
         Self::emit_resource_event(
-            &self.resource_event_tx,
+            &self.resource_events,
             &self.accounting_event_tx,
             LinkResourceEvent::Started {
                 link_id,
@@ -7279,7 +7580,7 @@ impl LinkManager {
         if let Some(reason) = failure {
             active.outbound_split_queues.remove(&resource_id);
             Self::emit_resource_event(
-                &self.resource_event_tx,
+                &self.resource_events,
                 &self.accounting_event_tx,
                 LinkResourceEvent::Concluded {
                     link_id,
@@ -7750,7 +8051,7 @@ impl LinkManager {
 
     /// Install the bounded best-effort Resource lifecycle channel.
     pub fn set_resource_event_channel(&mut self, tx: mpsc::Sender<LinkResourceEvent>) {
-        self.resource_event_tx = Some(tx);
+        self.resource_events.tx = Some(tx);
     }
 
     /// Install the ordered unbounded accounting stream described by
@@ -8315,6 +8616,57 @@ impl LinkManager {
         })
     }
 
+    fn send_tracked_link_resource(
+        &mut self,
+        link_id: &[u8; 16],
+        payload: Vec<u8>,
+        options: ResourceOptions,
+        progress: watch::Sender<f64>,
+        conclusion: oneshot::Sender<Result<LinkSessionResourceReceipt, LinkSessionResourceError>>,
+    ) -> Result<LinkResourceSendReceipt, LinkSendError> {
+        let active = self
+            .active_links
+            .get(link_id)
+            .ok_or(LinkSendError::LinkNotFound)?;
+        if !matches!(active.link.state, LinkState::Active | LinkState::Stale) {
+            return Err(LinkSendError::LinkNotActive);
+        }
+        if active.link.session_keys().is_none() {
+            return Err(LinkSendError::NoSessionKeys);
+        }
+        let data_size = payload.len();
+        let (resource_hash, total_segments) = self
+            .start_resource_transfer_inner(
+                link_id,
+                ResourceTransferStart {
+                    data: payload,
+                    metadata: options.metadata,
+                    auto_compress: options.auto_compress,
+                    app_flag: options.app_flag,
+                    request_id: None,
+                    is_response: false,
+                    allow_handshake: false,
+                },
+            )
+            .ok_or(LinkSendError::ResourceStartFailed)?;
+        self.resource_events.track(
+            *link_id,
+            resource_hash,
+            TrackedOutboundResource {
+                data_size,
+                total_segments,
+                transfer_size: 0,
+                last_segment_hash: resource_hash,
+                progress,
+                conclusion,
+            },
+        );
+        Ok(LinkResourceSendReceipt {
+            link_id: *link_id,
+            resource_hash,
+        })
+    }
+
     /// Send a packet when the payload fits the Link MDU, otherwise a Resource.
     /// Both receipt variants identify locally admitted work; delivery is observed
     /// separately through proof and Resource lifecycle notifications.
@@ -8377,7 +8729,7 @@ impl LinkManager {
                     };
                     queue.remove(position);
                     Self::emit_resource_event(
-                        &self.resource_event_tx,
+                        &self.resource_events,
                         &self.accounting_event_tx,
                         LinkResourceEvent::Concluded {
                             link_id: *link_id,
@@ -8445,7 +8797,7 @@ impl LinkManager {
                     active,
                     &mut self.active_inbound_lifecycles,
                     &mut self.pending_inbound_request_resources,
-                    &self.resource_event_tx,
+                    &self.resource_events,
                     &self.accounting_event_tx,
                     *link_id,
                     logical_id,
@@ -8457,7 +8809,7 @@ impl LinkManager {
 
         if direction == LinkResourceDirection::Outbound {
             Self::emit_resource_event(
-                &self.resource_event_tx,
+                &self.resource_events,
                 &self.accounting_event_tx,
                 LinkResourceEvent::Concluded {
                     link_id: *link_id,
@@ -8631,11 +8983,13 @@ impl LinkManager {
                 data,
                 metadata,
                 auto_compress,
+                app_flag: false,
                 request_id: None,
                 is_response: false,
                 allow_handshake: false,
             },
         )
+        .map(|(resource_id, _)| resource_id)
     }
 
     fn start_response_resource(
@@ -8652,22 +9006,26 @@ impl LinkManager {
                 data,
                 metadata,
                 auto_compress,
+                app_flag: false,
                 request_id: Some(request_id.to_vec()),
                 is_response: true,
                 allow_handshake: false,
             },
         )
+        .map(|(resource_id, _)| resource_id)
     }
 
+    /// Returns the logical Resource hash and its segment count.
     fn start_resource_transfer_inner(
         &mut self,
         link_id: &[u8; 16],
         request: ResourceTransferStart,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<([u8; 32], usize)> {
         let ResourceTransferStart {
             data,
             metadata,
             auto_compress,
+            app_flag,
             request_id,
             is_response,
             allow_handshake,
@@ -8730,6 +9088,10 @@ impl LinkManager {
             .ok()?
             .segments
         };
+        let mut resources = resources;
+        for resource in &mut resources {
+            resource.flags.app_flag = app_flag;
+        }
 
         let resource_key = resources
             .first()
@@ -8744,7 +9106,7 @@ impl LinkManager {
         let rest = (!transfers.is_empty()).then_some(OutboundSplitQueue::Prebuilt(transfers));
         self.admit_outbound_resource(link_id, resource_key, first, rest)?;
         Self::emit_resource_event(
-            &self.resource_event_tx,
+            &self.resource_events,
             &self.accounting_event_tx,
             LinkResourceEvent::Started {
                 link_id: *link_id,
@@ -8755,7 +9117,7 @@ impl LinkManager {
             },
         );
 
-        Some(resource_key)
+        Some((resource_key, total_segments))
     }
 
     fn outbound_busy(active: &ActiveLink) -> bool {
@@ -8878,7 +9240,7 @@ impl LinkManager {
                     }
                 } else {
                     Self::emit_resource_event(
-                        &self.resource_event_tx,
+                        &self.resource_events,
                         &self.accounting_event_tx,
                         LinkResourceEvent::Concluded {
                             link_id,
@@ -9018,7 +9380,7 @@ impl LinkManager {
                         );
                     }
                     Self::emit_resource_event(
-                        &self.resource_event_tx,
+                        &self.resource_events,
                         &self.accounting_event_tx,
                         LinkResourceEvent::Concluded {
                             link_id: *link_id,
@@ -9035,7 +9397,7 @@ impl LinkManager {
                     active,
                     &mut self.active_inbound_lifecycles,
                     &mut self.pending_inbound_request_resources,
-                    &self.resource_event_tx,
+                    &self.resource_events,
                     &self.accounting_event_tx,
                     *link_id,
                     *resource_hash,
@@ -9108,6 +9470,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// A request stamped at the default link cost, as 1.6.2 initiators send and
+    /// responders require (`ALWAYS_STAMP_LRS`, `LR_STAMPS_ENFORCED`).
+    fn stamped_initiator(dest_hash: [u8; 16], hops: u8) -> (Link, Vec<u8>) {
+        let policy = rns_link::stamp::LinkStampPolicy::default();
+        let cost = policy.request_cost(None).expect("default policy stamps");
+        let keys = rns_link::stamp::generate_stamped_ephemeral_keys(
+            &dest_hash,
+            cost,
+            &policy.control(cost),
+        )
+        .expect("stamped keys");
+        Link::new_initiator_with_keys(dest_hash, hops, keys, rns_wire::constants::MTU as u32)
+    }
     use rns_identity::identity::LocalKeyBackend;
     use std::sync::{
         Arc, Mutex,
@@ -9168,6 +9544,7 @@ mod tests {
 
     #[test]
     fn validated_destination_delivery_proof_reaches_application_channel() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (transport_tx, _transport_rx) = mpsc::channel(1);
         let (_event_tx, event_rx) = mpsc::channel(1);
         let mut manager = LinkManager::new(transport_tx, event_rx, [0xA0; 16], None);
@@ -9187,6 +9564,7 @@ mod tests {
 
     #[test]
     fn channel_message_registration_is_bounded_to_user_types_and_idempotent() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (transport_tx, _transport_rx) = mpsc::channel(1);
         let (_event_tx, event_rx) = mpsc::channel(1);
         let mut manager = LinkManager::new(transport_tx, event_rx, [0xA1; 16], None);
@@ -9285,6 +9663,7 @@ mod tests {
 
     #[test]
     fn test_link_manager_creation() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, _rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let lm = LinkManager::new(tx, event_rx, [0xAA; 16], None);
@@ -9294,6 +9673,7 @@ mod tests {
 
     #[test]
     fn responder_suppresses_redundant_keepalive_after_recent_outbound() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let destination_hash = [0xA1; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -9325,6 +9705,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -9364,6 +9745,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_register_destination_channel() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (actor, tx) = rns_transport::actor::TransportActor::new();
         tokio::spawn(actor.run());
 
@@ -9377,6 +9759,7 @@ mod tests {
 
     #[test]
     fn test_link_manager_handles_link_closed() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, mut rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let mut lm = LinkManager::new(tx, event_rx, [0xCC; 16], None);
@@ -9402,6 +9785,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         own_test_endpoint(&mut lm, link_id);
@@ -9427,6 +9811,7 @@ mod tests {
     /// as inbound; only a response is evidence of the peer.
     #[test]
     fn initiator_keepalive_request_is_no_sign_of_the_peer() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0xD3; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -9488,6 +9873,7 @@ mod tests {
 
     #[test]
     fn data_inactivity_timeout_tears_down_idle_links_and_ignores_keepalives() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0xD2; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -9577,6 +9963,7 @@ mod tests {
 
     #[test]
     fn remote_link_close_runs_full_cleanup() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -9642,6 +10029,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         own_test_endpoint(&mut lm, link_id);
@@ -9677,6 +10065,7 @@ mod tests {
 
     #[test]
     fn try_step_processes_queued_destination_event_without_consuming_manager() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, _rx) = mpsc::channel(16);
         let (event_tx, event_rx) = mpsc::channel(16);
         let mut lm = LinkManager::new(tx, event_rx, [0xCE; 16], None);
@@ -9698,6 +10087,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -9712,6 +10102,7 @@ mod tests {
 
     #[test]
     fn test_link_request_without_identity_rejected() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, _rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let mut lm = LinkManager::new(tx, event_rx, [0xDD; 16], None);
@@ -9740,13 +10131,14 @@ mod tests {
 
     #[test]
     fn backend_identity_accepts_link_request_without_raw_signing_key() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, mut rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let (identity, identity_ed25519_pub, _signing_seed) = backend_identity(true);
         let mut lm = LinkManager::with_destination(tx, event_rx, &identity, "test.hw", None);
 
         let dest_hash = lm.destination_hash;
-        let (mut initiator, request_data) = Link::new_initiator(dest_hash, 1);
+        let (mut initiator, request_data) = stamped_initiator(dest_hash, 1);
         let raw = link_request_raw(dest_hash, &request_data);
 
         lm.handle_link_request(&raw, 1);
@@ -9803,6 +10195,7 @@ mod tests {
 
     #[test]
     fn accepted_inbound_link_is_removed_from_owned_destination_on_close() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (transport_tx, _transport_rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let identity = Identity::new();
@@ -9814,7 +10207,7 @@ mod tests {
             identity.get_signing_key(),
         );
         let destination_hash = manager.destination_hash;
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
 
         manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 1);
 
@@ -9830,14 +10223,51 @@ mod tests {
     }
 
     #[test]
+    fn a_request_below_the_link_cost_is_refused_and_counted() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_exclusive(
+            rns_transport::stamps::StampPolicy::default(),
+            None,
+        );
+        let destination_hash = [0xD5; 16];
+        let (transport_tx, _transport_rx) = mpsc::channel(16);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let mut manager = LinkManager::new(
+            transport_tx,
+            event_rx,
+            destination_hash,
+            Some(Ed25519PrivateKey::generate()),
+        );
+        let request_data = std::iter::repeat_with(|| {
+            Link::new_initiator_with_keys(
+                destination_hash,
+                1,
+                rns_link::handshake::EphemeralKeys::generate(),
+                rns_wire::constants::MTU as u32,
+            )
+            .1
+        })
+        .find(|request| {
+            !rns_link::stamp::link_request_stamp_valid(&destination_hash, request, 12.5)
+        })
+        .unwrap();
+        let before = crate::stamp_events::link_requests_refused_low_stamp();
+
+        manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 1);
+
+        assert_eq!(manager.active_link_count(), 0);
+        assert!(crate::stamp_events::link_requests_refused_low_stamp() > before);
+    }
+
+    #[test]
     fn responder_phy_stats_retain_handshake_sample_and_follow_tracking_gate() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let destination_hash = [0xD4; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let (transport_tx, _transport_rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let mut manager =
             LinkManager::new(transport_tx, event_rx, destination_hash, Some(identity_key));
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         let link_id = initiator.link_id;
 
         manager.handle_link_request_with_metrics(
@@ -9892,6 +10322,7 @@ mod tests {
 
     #[test]
     fn backend_identity_link_request_fails_closed_when_signer_unavailable() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, mut rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let (identity, _identity_ed25519_pub, _signing_seed) = backend_identity(false);
@@ -9909,6 +10340,7 @@ mod tests {
 
     #[test]
     fn test_with_destination_constructor() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, _rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
 
@@ -9951,6 +10383,7 @@ mod tests {
 
     #[test]
     fn live_destination_dispatch_runs_callback_and_preserves_raw_delivery() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
         let identity = Identity::new();
@@ -9994,6 +10427,7 @@ mod tests {
 
     #[test]
     fn live_destination_dispatch_honors_proof_strategy_and_format() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         use rns_identity::destination::ProofStrategy;
 
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -10275,6 +10709,83 @@ mod tests {
         );
     }
 
+    fn timebase_manager() -> (LinkManager, mpsc::Receiver<TransportMessage>) {
+        let (transport_tx, transport_rx) = mpsc::channel(16);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let identity = Identity::new();
+        let manager = LinkManager::with_destination(
+            transport_tx,
+            event_rx,
+            &identity,
+            "test.timebase",
+            identity.get_signing_key(),
+        );
+        (manager, transport_rx)
+    }
+
+    fn sent_announces(rx: &mut mpsc::Receiver<TransportMessage>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|message| matches!(message, TransportMessage::Outbound(_)))
+            .count()
+    }
+
+    /// Destination.announce (1.6.2): an announce asked for in its predecessor's
+    /// second waits 2.5 s, one more while it waits is dropped.
+    #[test]
+    fn a_same_second_announce_waits_once_and_another_is_dropped() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_unstamped();
+        let (mut manager, mut rx) = timebase_manager();
+        assert!(manager.handle_command(LinkManagerCommand::Announce));
+        assert_eq!(sent_announces(&mut rx), 1);
+
+        manager.announce_timebase = unix_now() as u64 + 60;
+        assert!(manager.handle_command(LinkManagerCommand::Announce));
+        assert!(manager.handle_command(LinkManagerCommand::Announce));
+        assert_eq!(sent_announces(&mut rx), 0);
+        let (due, _) = manager.deferred_announce.as_ref().expect("one waits");
+        assert!(*due > std::time::Instant::now() + std::time::Duration::from_secs(2));
+
+        manager.release_deferred_announce();
+        assert_eq!(sent_announces(&mut rx), 0, "not before its wait is over");
+        manager.announce_timebase = 0;
+        manager.deferred_announce.as_mut().unwrap().0 = std::time::Instant::now();
+        manager.release_deferred_announce();
+        assert_eq!(sent_announces(&mut rx), 1);
+        assert!(manager.deferred_announce.is_none());
+    }
+
+    #[test]
+    fn a_deferred_announce_still_in_its_predecessors_second_is_dropped() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_unstamped();
+        let (mut manager, mut rx) = timebase_manager();
+        manager.announce_timebase = unix_now() as u64 + 60;
+        assert!(manager.handle_command(LinkManagerCommand::Announce));
+        manager.deferred_announce.as_mut().unwrap().0 = std::time::Instant::now();
+        manager.release_deferred_announce();
+        assert_eq!(sent_announces(&mut rx), 0);
+        assert!(
+            manager.deferred_announce.is_none(),
+            "dropped, not deferred again"
+        );
+    }
+
+    #[test]
+    fn path_responses_are_never_deferred_and_still_set_the_timebase() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_unstamped();
+        let (mut manager, mut rx) = timebase_manager();
+        manager.announce_timebase = unix_now() as u64 + 60;
+        assert!(manager.handle_command(LinkManagerCommand::AnnounceWith {
+            options: DestinationAnnounceOptions {
+                path_response: true,
+                ..DestinationAnnounceOptions::default()
+            },
+            result_tx: None,
+        }));
+        assert_eq!(sent_announces(&mut rx), 1);
+        assert_eq!(manager.announce_timebase, unix_now() as u64);
+        assert!(manager.deferred_announce.is_none());
+    }
+
     #[test]
     fn default_announce_command_uses_owned_destination() {
         let _stamps = crate::destination_stamper::test_settings::blocking_unstamped();
@@ -10298,6 +10809,7 @@ mod tests {
 
     #[test]
     fn link_established_channel_fires_when_responder_activates() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0x35; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -10328,6 +10840,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -10358,6 +10871,7 @@ mod tests {
     /// The initiator keeps its construction-time value (Link.py).
     #[test]
     fn lrrtt_activation_sets_expected_hops_on_destination_side() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0x37; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -10387,6 +10901,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -10418,6 +10933,7 @@ mod tests {
     /// its RTT. Such values used to panic the whole LinkManager task.
     #[test]
     fn hostile_lrrtt_rtt_activates_responder_without_panicking() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         for peer_rtt in [
             f64::INFINITY,
             f64::NEG_INFINITY,
@@ -10454,6 +10970,7 @@ mod tests {
                     inbound_split_resources: HashMap::new(),
                     segment_routing: HashMap::new(),
                     inbound_spools: HashMap::new(),
+                    packet_delivery: None,
                 },
             );
 
@@ -10488,6 +11005,7 @@ mod tests {
 
     #[test]
     fn late_resource_control_failure_concludes_once_without_closing_sibling_link_work() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_peer, link) = handshaken_link_pair();
         let id = link.link_id;
         let (transport, mut outgoing) = mpsc::channel(64);
@@ -10544,6 +11062,7 @@ mod tests {
 
     #[test]
     fn request_resource_transfer_can_start_before_responder_lrrtt_activation() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0x36; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let (_initiator, request_data) = Link::new_initiator(dest_hash, 1);
@@ -10570,6 +11089,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -10586,11 +11106,13 @@ mod tests {
                     data: b"fetch-response".to_vec(),
                     metadata: None,
                     auto_compress: false,
+                    app_flag: false,
                     request_id: None,
                     is_response: false,
                     allow_handshake: true,
                 },
             )
+            .map(|(resource_id, _)| resource_id)
             .expect("request-triggered resource can start during handshake");
 
         let outbound = next_transport_message(&mut transport_rx).expect("resource adv queued");
@@ -10615,6 +11137,7 @@ mod tests {
 
     #[test]
     fn responder_accepts_packet_request_before_lrrtt_activation() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0x37; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -10647,6 +11170,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -10717,6 +11241,7 @@ mod tests {
 
     #[test]
     fn test_destination_link_acceptance_gating() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, _transport_rx) = mpsc::channel(64);
         let (_event_tx, event_rx) = mpsc::channel(16);
 
@@ -10858,6 +11383,7 @@ mod tests {
             inbound_split_resources: HashMap::new(),
             segment_routing: HashMap::new(),
             inbound_spools: HashMap::new(),
+            packet_delivery: None,
         }
     }
 
@@ -10884,6 +11410,7 @@ mod tests {
 
     #[test]
     fn responder_binds_request_interface_before_registering_and_proving_link() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let identity = Identity::new();
         let destination_hash =
             Destination::hash_from_name_and_identity("endpoint.binding", Some(&identity.hash));
@@ -10898,7 +11425,7 @@ mod tests {
         );
         assert_eq!(manager.destination_hash, destination_hash);
 
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         let raw = link_request_raw(destination_hash, &request_data);
         manager.handle_link_request(&raw, 73);
 
@@ -10938,6 +11465,7 @@ mod tests {
 
     #[test]
     fn link_interface_command_answers_an_inbound_links_interface() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let identity = Identity::new();
         let destination_hash =
             Destination::hash_from_name_and_identity("endpoint.binding", Some(&identity.hash));
@@ -10950,7 +11478,7 @@ mod tests {
             "endpoint.binding",
             identity.get_signing_key(),
         );
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 41);
         let Ok(TransportMessage::BindLinkEndpoint {
             lifecycle_tx,
@@ -10977,6 +11505,7 @@ mod tests {
 
     #[test]
     fn responder_counts_lrproof_as_link_outbound() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         // Link.py prove() sends LRPROOF as Link traffic, so a keepalive before
         // LRRTT finds recent outbound and the 360 s default interval: no echo.
         let identity = Identity::new();
@@ -10991,7 +11520,7 @@ mod tests {
             "endpoint.binding",
             identity.get_signing_key(),
         );
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         let link_id = initiator.link_id;
         manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 73);
         let Ok(TransportMessage::BindLinkEndpoint {
@@ -11055,6 +11584,7 @@ mod tests {
 
     #[test]
     fn responder_bind_failure_closes_unbound_link_owner() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let identity = Identity::new();
         let destination_hash =
             Destination::hash_from_name_and_identity("endpoint.bind-failure", Some(&identity.hash));
@@ -11067,7 +11597,7 @@ mod tests {
             "endpoint.bind-failure",
             identity.get_signing_key(),
         );
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 99);
 
         let TransportMessage::BindLinkEndpoint {
@@ -11087,6 +11617,7 @@ mod tests {
 
     #[test]
     fn terminal_lifecycle_between_bind_polls_cancels_exact_candidate() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let identity = Identity::new();
         let destination_hash = Destination::hash_from_name_and_identity(
             "endpoint.bind-terminal-race",
@@ -11101,7 +11632,7 @@ mod tests {
             "endpoint.bind-terminal-race",
             identity.get_signing_key(),
         );
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         let link_id = initiator.link_id;
         manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 41);
 
@@ -11195,6 +11726,7 @@ mod tests {
 
     #[test]
     fn responder_bind_conflict_publishes_no_handshake_or_foreign_cleanup() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         for result in [
             LinkEndpointBindResult::AlreadyBound,
             LinkEndpointBindResult::Conflict {
@@ -11216,7 +11748,7 @@ mod tests {
                 "endpoint.bind-conflict",
                 identity.get_signing_key(),
             );
-            let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+            let (initiator, request_data) = stamped_initiator(destination_hash, 1);
             manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 17);
 
             let TransportMessage::BindLinkEndpoint {
@@ -11248,6 +11780,7 @@ mod tests {
 
     #[tokio::test]
     async fn responder_conflict_leaves_preexisting_transport_endpoint_usable() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (actor, transport_tx) = rns_transport::actor::TransportActor::new();
         let actor_task = tokio::spawn(actor.run());
         let (interface_tx, mut interface_rx) = mpsc::channel(8);
@@ -11368,6 +11901,7 @@ mod tests {
 
     #[test]
     fn late_bound_result_releases_only_the_unpublished_endpoint() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let identity = Identity::new();
         let destination_hash =
             Destination::hash_from_name_and_identity("endpoint.late-bound", Some(&identity.hash));
@@ -11380,7 +11914,7 @@ mod tests {
             "endpoint.late-bound",
             identity.get_signing_key(),
         );
-        let (initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (initiator, request_data) = stamped_initiator(destination_hash, 1);
         manager.handle_link_request(&link_request_raw(destination_hash, &request_data), 23);
 
         let TransportMessage::BindLinkEndpoint {
@@ -11444,6 +11978,7 @@ mod tests {
 
     #[test]
     fn responder_rejects_wrong_interface_before_link_delivery() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -11471,6 +12006,7 @@ mod tests {
 
     #[test]
     fn responder_endpoint_terminal_closes_only_exact_link_owner() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, _transport_rx) = mpsc::channel(8);
@@ -11498,6 +12034,7 @@ mod tests {
 
     #[test]
     fn stale_generation_lifecycle_cannot_close_current_active_state() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, _transport_rx) = mpsc::channel(8);
@@ -11525,6 +12062,7 @@ mod tests {
 
     #[test]
     fn responder_staged_send_rejection_closes_exact_link_owner() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -11565,6 +12103,7 @@ mod tests {
 
     #[test]
     fn responder_send_dropped_by_a_full_link_fifo_keeps_the_link() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -11602,6 +12141,7 @@ mod tests {
 
     #[test]
     fn responder_packet_without_receipt_reports_admission_and_accounts_nothing() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         use crate::link_session::PacketAdmission;
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
@@ -11693,6 +12233,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatched_packet_without_receipt_reports_sent_and_accounts_nothing() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use crate::link_session::PacketAdmission;
         use rns_transport::actor::TransportActor;
         use rns_transport::constants::{InterfaceDirection, InterfaceMode};
@@ -11775,6 +12316,7 @@ mod tests {
 
     #[tokio::test]
     async fn responder_best_effort_media_uses_typed_endpoint_and_reports_drop() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -11811,6 +12353,7 @@ mod tests {
 
     #[test]
     fn responder_close_is_atomic_and_does_not_preempt_teardown_cleanup() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -11846,6 +12389,7 @@ mod tests {
 
     #[test]
     fn rejected_atomic_close_falls_back_to_explicit_cleanup() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -11880,6 +12424,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_drains_owned_endpoint_cleanup_after_ingress_backpressure() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(1);
@@ -11940,10 +12485,11 @@ mod tests {
 
     #[test]
     fn same_id_local_replay_waits_for_old_cleanup_generation_barrier() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let destination_hash = [0xD7; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_public = identity_key.public_key();
-        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (mut initiator, request_data) = stamped_initiator(destination_hash, 1);
         let (mut responder, proof) =
             Link::new_responder(&request_data, &identity_key, destination_hash, 1).unwrap();
         let rtt = initiator
@@ -12033,10 +12579,11 @@ mod tests {
 
     #[test]
     fn barrier_ack_waits_for_a_following_lifecycle_drain_before_replay() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let destination_hash = [0xD9; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_public = identity_key.public_key();
-        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (mut initiator, request_data) = stamped_initiator(destination_hash, 1);
         let (mut responder, proof) =
             Link::new_responder(&request_data, &identity_key, destination_hash, 1).unwrap();
         let rtt = initiator
@@ -12113,6 +12660,7 @@ mod tests {
 
     #[test]
     fn tombstones_retire_when_the_transport_is_gone() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder) = handshaken_link_pair();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(8);
@@ -12142,10 +12690,11 @@ mod tests {
 
     #[test]
     fn atomic_close_tombstones_same_id_until_exact_lifecycle_and_barrier() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let destination_hash = [0xD8; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_public = identity_key.public_key();
-        let (mut initiator, request_data) = Link::new_initiator(destination_hash, 1);
+        let (mut initiator, request_data) = stamped_initiator(destination_hash, 1);
         let (mut responder, proof) =
             Link::new_responder(&request_data, &identity_key, destination_hash, 1).unwrap();
         let rtt = initiator
@@ -12245,6 +12794,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_deferred_request_answers_with_the_declared_reply() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (mut sender, receiver) = handshaken_link_pair();
         let link_id = receiver.link_id;
         let (actor, actor_tx) = rns_transport::actor::TransportActor::new();
@@ -12282,6 +12832,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         manager.set_link_endpoint_dispatch_handle(dispatch.clone());
@@ -12335,6 +12886,7 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_requests_keep_owner_and_resource_reservations() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (mut sender, receiver) = handshaken_link_pair();
         let link_id = receiver.link_id;
         let (actor, actor_tx) = rns_transport::actor::TransportActor::new();
@@ -12372,6 +12924,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         manager.set_link_endpoint_dispatch_handle(dispatch.clone());
@@ -12495,6 +13048,7 @@ mod tests {
 
     #[test]
     fn identify_before_rtt_is_tracked_for_link_requests() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         // A Python initiator can send LINKIDENTIFY ahead of its RTT packet; the
         // identity must still reach the request handlers that follow it.
         let dest_hash = [0x78u8; 16];
@@ -12530,6 +13084,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         own_test_endpoint(&mut manager, link_id);
@@ -12587,6 +13142,7 @@ mod tests {
 
     #[test]
     fn destination_request_handler_receives_context_and_enforces_allowlist() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (mut sender_link, mut receiver_link) = handshaken_link_pair();
         let remote_identity = Identity::new();
         let identify = sender_link
@@ -12615,6 +13171,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -12722,6 +13279,7 @@ mod tests {
 
     #[test]
     fn handler_replies_follow_upstream_and_a_panic_fails_only_its_request() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (mut sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -12799,6 +13357,7 @@ mod tests {
 
     #[test]
     fn completed_request_resource_dispatches_handler_not_resource_callbacks() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(64);
@@ -12824,6 +13383,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -12963,6 +13523,7 @@ mod tests {
 
     #[test]
     fn channel_packet_is_proved_and_dispatched() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = receiver_link.link_id;
         let receiver_rtt = receiver_link.rtt_secs();
@@ -13015,6 +13576,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13044,6 +13606,7 @@ mod tests {
 
     #[test]
     fn backend_identity_signs_channel_packet_delivery_proof() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (identity, identity_ed25519_pub, signing_seed) = backend_identity(true);
         let destination_hash = [0xBC; 16];
         let signing_key = Ed25519PrivateKey::from_bytes(&signing_seed);
@@ -13115,6 +13678,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13137,6 +13701,7 @@ mod tests {
 
     #[test]
     fn unavailable_backend_withholds_channel_proof_and_plaintext() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (identity, identity_ed25519_pub, signing_seed, availability) =
             controlled_backend_identity(true);
         let destination_hash = [0xBD; 16];
@@ -13209,6 +13774,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13220,6 +13786,7 @@ mod tests {
 
     #[test]
     fn channel_send_on_a_closed_transport_is_an_error_not_backpressure() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (initiator, _responder, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = initiator.link_id;
         let (tx, rx) = mpsc::channel(16);
@@ -13240,6 +13807,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         lm.get_channel(&link_id)
@@ -13257,6 +13825,7 @@ mod tests {
     /// echo round-trip yields matching data counters on both peers.
     #[test]
     fn channel_echo_round_trip_counts_matching_tx_rx_bytes() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         fn payload_len(raw: &[u8]) -> u64 {
             let (_, offset) = rns_wire::header::PacketHeader::unpack(raw).unwrap();
             (raw.len() - offset) as u64
@@ -13280,6 +13849,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             }
         }
 
@@ -13340,6 +13910,7 @@ mod tests {
 
     #[test]
     fn backend_identity_signs_link_packet_delivery_proof() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (identity, identity_ed25519_pub, signing_seed) = backend_identity(true);
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
         let (_event_tx, event_rx) = mpsc::channel(16);
@@ -13394,6 +13965,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13421,6 +13993,7 @@ mod tests {
 
     #[test]
     fn responder_handshake_data_is_proved_before_local_delivery() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0xB7; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -13470,6 +14043,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13499,6 +14073,7 @@ mod tests {
 
     #[test]
     fn link_packet_delivery_proof_survives_full_transport_ingress() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link, identity_key) = handshaken_link_pair_with_identity();
         let link_id = receiver_link.link_id;
         let encrypted = sender_link
@@ -13543,6 +14118,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13582,6 +14158,7 @@ mod tests {
 
     #[test]
     fn resource_control_staging_flushes_in_order_after_transport_saturation() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator, responder, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = responder.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(1);
@@ -13602,6 +14179,7 @@ mod tests {
             inbound_split_resources: HashMap::new(),
             segment_routing: HashMap::new(),
             inbound_spools: HashMap::new(),
+            packet_delivery: None,
         };
 
         assert!(LinkManager::send_resource_action(
@@ -13661,6 +14239,7 @@ mod tests {
 
     #[test]
     fn link_control_staging_is_bounded() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (transport_tx, _transport_rx) = mpsc::channel(1);
         transport_tx
             .try_send(TransportMessage::DeregisterDestination { hash: [0xF2; 16] })
@@ -13686,6 +14265,7 @@ mod tests {
 
     #[test]
     fn channel_packet_without_open_channel_is_dropped() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = receiver_link.link_id;
         let mut sender_channel = rns_protocol::channel::LinkChannel::new_encrypted(
@@ -13730,6 +14310,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13742,6 +14323,7 @@ mod tests {
 
     #[test]
     fn channel_packet_before_active_link_is_not_proved_or_dispatched() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dest_hash = [0x78u8; 16];
         let identity_key = Ed25519PrivateKey::generate();
         let identity_pub = identity_key.public_key();
@@ -13803,6 +14385,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13823,6 +14406,7 @@ mod tests {
 
     #[test]
     fn link_packet_proof_marks_channel_sequence_delivered() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = sender_link.link_id;
 
@@ -13843,6 +14427,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -13893,6 +14478,7 @@ mod tests {
 
     #[test]
     fn send_link_packet_emits_plain_link_data_and_proof_event() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (initiator_link, responder_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = responder_link.link_id;
 
@@ -13917,6 +14503,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -14163,6 +14750,7 @@ mod tests {
 
     #[test]
     fn resource_wait_accounting_coalesces_and_replays_current_owner_for_new_subscriber() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_, mut local_link, _) = handshaken_link_pair_with_identity();
         local_link.rtt = Some(std::time::Duration::from_secs(90));
         let link_id = local_link.link_id;
@@ -14185,6 +14773,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         let receipt = manager
@@ -14238,6 +14827,7 @@ mod tests {
 
     #[test]
     fn legacy_terminal_notifications_retry_after_local_backpressure() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (packet_tx, mut packet_rx) = mpsc::channel(1);
         let (resource_tx, mut resource_rx) = mpsc::channel(1);
         let (closed_tx, _closed_rx) = mpsc::channel(1);
@@ -14298,6 +14888,7 @@ mod tests {
 
     #[test]
     fn ordinary_none_and_unknown_contexts_preserve_delivery_policy() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender, receiver, key) = handshaken_link_pair_with_identity();
         let id = receiver.link_id;
         let (tx, mut transport) = mpsc::channel(16);
@@ -14344,13 +14935,14 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_responder_request_cannot_bind_reused_interface_id() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use rns_transport::actor::TransportActor;
         use rns_transport::constants::{InterfaceDirection, InterfaceMode};
         use rns_transport::messages::{InterfaceEntry, InterfaceOwner};
         let old_owner = InterfaceOwner::new();
         let destination = [0x72; 16];
         let key = Ed25519PrivateKey::generate();
-        let (initiator, request) = Link::new_initiator(destination, 1);
+        let (initiator, request) = stamped_initiator(destination, 1);
         let id = initiator.link_id;
         let (actor, tx) = TransportActor::new();
         let (driver_tx, mut driver_rx) = mpsc::channel(8);
@@ -14655,6 +15247,7 @@ mod tests {
 
     #[test]
     fn inbound_link_data_delivery_is_independent_of_proof_capacity() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (initiator_link, responder_link, identity_key) = handshaken_link_pair_with_identity();
         let link_id = responder_link.link_id;
 
@@ -14677,6 +15270,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -14714,6 +15308,7 @@ mod tests {
 
     #[test]
     fn stale_links_remain_sendable_for_packets_and_resources() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (initiator_link, mut responder_link, _identity_key) =
             handshaken_link_pair_with_identity();
         let link_id = responder_link.link_id;
@@ -14736,6 +15331,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -14759,6 +15355,7 @@ mod tests {
 
     #[test]
     fn send_link_resource_emits_resource_proof_event() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_initiator_link, responder_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = responder_link.link_id;
 
@@ -14783,6 +15380,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -14851,8 +15449,194 @@ mod tests {
         );
     }
 
+    fn manager_with_responder_link(
+        responder_link: Link,
+    ) -> (LinkManager, mpsc::Receiver<TransportMessage>) {
+        let (transport_tx, transport_rx) = mpsc::channel(16);
+        let (_event_tx, event_rx) = mpsc::channel(16);
+        let mut lm = LinkManager::new(transport_tx, event_rx, [0xC6; 16], None);
+        lm.active_links.insert(
+            responder_link.link_id,
+            ActiveLink {
+                link: responder_link,
+                _interface_id: 1,
+                interface_owner: None,
+                endpoint_authority: None,
+                channel: None,
+                inbound_resources: HashMap::new(),
+                outbound_resources: HashMap::new(),
+                outbound_split_queues: HashMap::new(),
+                inbound_split_resources: HashMap::new(),
+                segment_routing: HashMap::new(),
+                inbound_spools: HashMap::new(),
+                packet_delivery: None,
+            },
+        );
+        (lm, transport_rx)
+    }
+
+    fn link_proof_packet(
+        link_id: [u8; 16],
+        context: rns_wire::context::PacketContext,
+        proof: &[u8],
+    ) -> Vec<u8> {
+        let header = rns_wire::header::PacketHeader {
+            flags: rns_wire::flags::PacketFlags {
+                header_type: rns_wire::flags::HeaderType::Header1,
+                context_flag: false,
+                transport_type: rns_wire::flags::TransportType::Broadcast,
+                destination_type: rns_wire::flags::DestinationType::Link,
+                packet_type: rns_wire::flags::PacketType::Proof,
+            },
+            hops: 0,
+            transport_id: None,
+            destination_hash: link_id,
+            context,
+        };
+        let mut raw = header.pack();
+        raw.extend_from_slice(proof);
+        raw
+    }
+
+    #[test]
+    fn a_responder_packet_receipt_concludes_by_proof_or_timeout() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
+        let (initiator_link, responder_link, _identity_key) = handshaken_link_pair_with_identity();
+        let link_id = responder_link.link_id;
+        let (mut lm, _transport_rx) = manager_with_responder_link(responder_link);
+        let mut send = |payload: &[u8]| {
+            let (outcome, outcome_rx) = oneshot::channel();
+            let (result_tx, mut result_rx) = oneshot::channel();
+            lm.handle_command(LinkManagerCommand::SendLinkPacketWithReceipt {
+                link_id,
+                payload: payload.to_vec(),
+                outcome,
+                result_tx,
+            });
+            (result_rx.try_recv().unwrap().unwrap(), outcome_rx)
+        };
+        let (proved, mut proved_outcome) = send(b"proved");
+        let (_unproved, mut unproved_outcome) = send(b"unproved");
+
+        let proof = initiator_link
+            .prove_packet_with_local_signer(&proved.packet_hash)
+            .unwrap();
+        lm.handle_inbound_packet(
+            &link_proof_packet(link_id, rns_wire::context::PacketContext::None, &proof),
+            1,
+        );
+        assert!(matches!(
+            proved_outcome.try_recv(),
+            Ok(PacketDeliveryOutcome::Delivered { .. })
+        ));
+
+        // Transport.jobs: the receipt check after its timeout fails it.
+        assert!(unproved_outcome.try_recv().is_err());
+        lm.packet_receipts
+            .poll(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        assert_eq!(
+            unproved_outcome.try_recv(),
+            Ok(PacketDeliveryOutcome::TimedOut)
+        );
+    }
+
+    #[test]
+    fn a_responder_resource_concludes_on_its_receipt() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
+        let (initiator_link, responder_link, _identity_key) = handshaken_link_pair_with_identity();
+        let link_id = responder_link.link_id;
+        let (mut lm, mut transport_rx) = manager_with_responder_link(responder_link);
+        let mut start = |lm: &mut LinkManager, payload: &[u8], app_flag: bool| {
+            let (progress, progress_rx) = watch::channel(0.0);
+            let (conclusion, conclusion_rx) = oneshot::channel();
+            let (result_tx, mut result_rx) = oneshot::channel();
+            lm.handle_command(LinkManagerCommand::SendLinkResourceWithReceipt {
+                link_id,
+                payload: payload.to_vec(),
+                options: ResourceOptions {
+                    app_flag,
+                    ..ResourceOptions::default()
+                },
+                progress,
+                conclusion,
+                result_tx,
+            });
+            let receipt = result_rx.try_recv().unwrap().unwrap();
+            let TransportMessage::Outbound(request) =
+                next_transport_message(&mut transport_rx).expect("resource ADV outbound")
+            else {
+                panic!("expected outbound resource ADV");
+            };
+            (receipt, request, progress_rx, conclusion_rx)
+        };
+
+        let (receipt, advertisement, progress_rx, mut conclusion_rx) =
+            start(&mut lm, b"deposit", true);
+        let (header, offset) = rns_wire::header::PacketHeader::unpack(&advertisement.raw).unwrap();
+        assert_eq!(
+            header.context,
+            rns_wire::context::PacketContext::ResourceAdv
+        );
+        let plaintext = initiator_link
+            .decrypt(&advertisement.raw[offset..])
+            .unwrap();
+        assert!(
+            ResourceAdvertisement::unpack(&plaintext)
+                .unwrap()
+                .flags
+                .app_flag
+        );
+        let (proof, transfer_size) = {
+            let transfer = &lm.active_links[&link_id].outbound_resources[&receipt.resource_hash];
+            let mut proof = transfer.resource.resource_hash.to_vec();
+            proof.extend_from_slice(&transfer.resource.expected_proof);
+            (proof, transfer.resource.total_size)
+        };
+        lm.handle_inbound_packet(
+            &link_proof_packet(
+                link_id,
+                rns_wire::context::PacketContext::ResourcePrf,
+                &proof,
+            ),
+            1,
+        );
+        let concluded = conclusion_rx.try_recv().unwrap().unwrap();
+        assert_eq!(concluded.resource_id, receipt.resource_hash);
+        assert_eq!(concluded.last_segment_hash, receipt.resource_hash);
+        assert_eq!(concluded.data_size, b"deposit".len());
+        assert_eq!(concluded.total_segments, 1);
+        assert_eq!(concluded.transfer_size, transfer_size);
+        assert_eq!(*progress_rx.borrow(), 1.0);
+
+        // A closed Link fails what it still carried.
+        let (_, _, _, mut conclusion_rx) = start(&mut lm, b"stranded", false);
+        lm.close_link(link_id, CloseReason::DestinationClosed, false);
+        assert!(matches!(
+            conclusion_rx.try_recv(),
+            Ok(Err(LinkSessionResourceError::Failed(_)))
+        ));
+    }
+
+    #[test]
+    fn no_data_for_is_reported_for_known_links() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
+        let (_initiator_link, responder_link, _identity_key) = handshaken_link_pair_with_identity();
+        let link_id = responder_link.link_id;
+        let (mut lm, _transport_rx) = manager_with_responder_link(responder_link);
+        let (result_tx, mut result_rx) = oneshot::channel();
+        lm.handle_command(LinkManagerCommand::LinkNoDataFor { link_id, result_tx });
+        assert!(result_rx.try_recv().unwrap().is_some());
+        let (result_tx, mut result_rx) = oneshot::channel();
+        lm.handle_command(LinkManagerCommand::LinkNoDataFor {
+            link_id: [0; 16],
+            result_tx,
+        });
+        assert_eq!(result_rx.try_recv().unwrap(), None);
+    }
+
     #[test]
     fn outbound_resource_can_be_cancelled_through_manager_command() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (peer_link, local_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = local_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -14874,6 +15658,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -14921,6 +15706,7 @@ mod tests {
 
     #[test]
     fn tick_retries_lost_resource_advertisement() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (peer_link, local_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = local_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -14956,6 +15742,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -14982,6 +15769,7 @@ mod tests {
 
     #[test]
     fn tick_retries_stalled_inbound_resource_request() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (peer_link, local_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = local_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -15027,6 +15815,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -15056,6 +15845,7 @@ mod tests {
 
     #[test]
     fn unmatched_valid_link_packet_proof_does_not_record_keepalive_proof() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = sender_link.link_id;
 
@@ -15076,6 +15866,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -15126,6 +15917,7 @@ mod tests {
     /// rncp_interop covers realistic sizes via the full HMU loop.
     #[tokio::test(flavor = "current_thread")]
     async fn test_split_resource_inbound_reassembles_via_coordinator() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use rns_protocol::resource::{OutboundResource, OutboundTransfer, TransferAction};
 
         let (sender_link, receiver_link) = handshaken_link_pair();
@@ -15156,6 +15948,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -15355,6 +16148,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -15424,6 +16218,7 @@ mod tests {
 
     #[test]
     fn inbound_split_resource_above_reassembly_limit_is_refused() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let size = 16 * 1024;
         let (events, contexts) = drive_split_with_advertised_size(size, Some(size - 1));
         assert_eq!(
@@ -15504,6 +16299,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         let mut lm = Some(lm);
@@ -15599,6 +16395,7 @@ mod tests {
 
     #[test]
     fn inbound_resource_taken_as_a_file_is_assembled_on_disk() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dir = tempfile::tempdir().unwrap();
         let size = 16 * 1024;
         let mut run = drive_spooled_split(dir.path(), size, AfterFirstSegment::Continue);
@@ -15639,6 +16436,7 @@ mod tests {
 
     #[test]
     fn inbound_resource_below_the_file_size_keeps_the_memory_limit() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dir = tempfile::tempdir().unwrap();
         let mut run = drive_spooled_split(dir.path(), 16 * 1024 + 1, AfterFirstSegment::Continue);
         assert_eq!(
@@ -15712,6 +16510,7 @@ mod tests {
 
     #[test]
     fn completed_file_without_a_receiver_is_removed() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let dir = tempfile::tempdir().unwrap();
         let run = drive_spooled_split(dir.path(), 0, AfterFirstSegment::Continue);
         assert_eq!(dir_entries(dir.path()), 1);
@@ -15763,6 +16562,7 @@ mod tests {
 
     #[test]
     fn one_segment_split_uses_original_hash_for_completion_and_terminal() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let payload = b"small payload through split API".to_vec();
@@ -15801,6 +16601,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         let (completion_tx, mut completion_rx) = mpsc::channel(1);
@@ -15855,6 +16656,7 @@ mod tests {
     /// the coordinator allocates nothing per advertised segment.
     #[tokio::test(flavor = "current_thread")]
     async fn test_split_resource_admits_large_total_segments_without_allocation() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use rns_protocol::resource::ResourceFlags;
         use rns_protocol::resource_adv::ResourceAdvertisement;
 
@@ -15885,6 +16687,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -15963,6 +16766,7 @@ mod tests {
     // kept) when the destination has no request handlers registered.
     #[tokio::test(flavor = "current_thread")]
     async fn test_inbound_request_resource_ignored_without_handlers() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         use rns_protocol::resource::ResourceFlags;
         use rns_protocol::resource_adv::ResourceAdvertisement;
 
@@ -15987,6 +16791,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -16032,6 +16837,7 @@ mod tests {
 
     #[test]
     fn resource_application_policy_accepts_rejects_and_ignores() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -16051,6 +16857,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         manager.set_resource_strategy(ResourceStrategy::AcceptApp);
@@ -16236,6 +17043,7 @@ mod tests {
 
     #[test]
     fn duplicate_resource_advertisement_does_not_repeat_admission_or_started() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -16255,6 +17063,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         manager.set_resource_strategy(ResourceStrategy::AcceptApp);
@@ -16309,6 +17118,7 @@ mod tests {
 
     #[test]
     fn invalid_solicited_hmu_immediately_concludes_inbound_resource() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let (transport_tx, mut transport_rx) = mpsc::channel(16);
@@ -16328,6 +17138,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         let (accounting_tx, mut accounting_rx) = mpsc::unbounded_channel();
@@ -16411,6 +17222,7 @@ mod tests {
 
     #[test]
     fn inbound_resource_lifecycle_reports_progress_and_completion() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let payload = b"inbound lifecycle".to_vec();
@@ -16435,6 +17247,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -16572,6 +17385,7 @@ mod tests {
 
     #[test]
     fn corrupt_inbound_resource_concludes_failed_and_releases_ownership() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (sender_link, receiver_link) = handshaken_link_pair();
         let (wrong_sender_link, _) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
@@ -16592,6 +17406,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         let (completion_tx, mut completion_rx) = mpsc::channel(1);
@@ -16653,6 +17468,7 @@ mod tests {
 
     #[test]
     fn inter_segment_deadline_concludes_once_and_cleans_coordinator() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
         let resource_id = [0xDA; 32];
@@ -16676,6 +17492,7 @@ mod tests {
                 )]),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
         manager.active_inbound_lifecycles.insert(
@@ -16721,6 +17538,7 @@ mod tests {
 
     #[test]
     fn accounting_stream_survives_full_legacy_channels() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let link_id = [0xD1; 16];
         let resource_id = [0xD2; 32];
         let payload = b"capacity-lossless completion".to_vec();
@@ -16749,7 +17567,10 @@ mod tests {
             .try_send((b"legacy tuple queued".to_vec(), [0xEE; 16]))
             .unwrap();
         let (accounting_tx, mut accounting_rx) = mpsc::unbounded_channel();
-        let legacy_event_tx = Some(legacy_event_tx);
+        let legacy_event_tx = ResourceEvents {
+            tx: Some(legacy_event_tx),
+            ..ResourceEvents::default()
+        };
         let legacy_completion_tx = Some(legacy_completion_tx);
         let legacy_tuple_tx = Some(legacy_tuple_tx);
         let accounting_tx = Some(accounting_tx);
@@ -16834,6 +17655,7 @@ mod tests {
 
     #[test]
     fn accounting_debug_redacts_completion_content() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let event = LinkManagerAccountingEvent::ResourceCompletion(ResourceCompletion {
             link_id: [0xD6; 16],
             resource_hash: [0xD7; 32],
@@ -16851,6 +17673,7 @@ mod tests {
 
     #[test]
     fn link_close_accounting_survives_full_legacy_channels_in_actor_order() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (_peer_link, mut local_link, _identity_key) = handshaken_link_pair_with_identity();
         let link_id = local_link.link_id;
         let (transport_tx, _transport_rx) = mpsc::channel(16);
@@ -16885,6 +17708,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -16918,7 +17742,7 @@ mod tests {
         );
 
         LinkManager::emit_resource_event(
-            &manager.resource_event_tx,
+            &manager.resource_events,
             &manager.accounting_event_tx,
             LinkResourceEvent::Started {
                 link_id,
@@ -16962,10 +17786,11 @@ mod tests {
 
     #[test]
     fn closed_accounting_receiver_does_not_block_or_panic() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (accounting_tx, accounting_rx) = mpsc::unbounded_channel();
         drop(accounting_rx);
         let accounting_tx = Some(accounting_tx);
-        let no_events = None;
+        let no_events = ResourceEvents::default();
         let no_completions = None;
         let no_legacy_completions = None;
         LinkManager::emit_resource_event(
@@ -17007,6 +17832,7 @@ mod tests {
     // the link (the dispatch-exception teardown).
     #[tokio::test(flavor = "current_thread")]
     async fn test_unparseable_advertisement_tears_down_link() {
+        let _stamps = crate::destination_stamper::test_settings::shared().await;
         let (sender_link, receiver_link) = handshaken_link_pair();
         let link_id = receiver_link.link_id;
 
@@ -17027,6 +17853,7 @@ mod tests {
                 inbound_split_resources: HashMap::new(),
                 segment_routing: HashMap::new(),
                 inbound_spools: HashMap::new(),
+                packet_delivery: None,
             },
         );
 
@@ -17059,6 +17886,7 @@ mod tests {
 
     #[test]
     fn test_real_link_request_handshake() {
+        let _stamps = crate::destination_stamper::test_settings::blocking_shared();
         let (tx, mut transport_rx) = mpsc::channel(64);
         let (_event_tx, event_rx) = mpsc::channel(16);
 
@@ -17066,7 +17894,7 @@ mod tests {
         let dest_hash = [0xEE; 16];
         let mut lm = LinkManager::new(tx, event_rx, dest_hash, Some(identity_key));
 
-        let (initiator_link, request_data) = Link::new_initiator(dest_hash, 1);
+        let (initiator_link, request_data) = stamped_initiator(dest_hash, 1);
 
         let flags = rns_wire::flags::PacketFlags {
             header_type: rns_wire::flags::HeaderType::Header1,

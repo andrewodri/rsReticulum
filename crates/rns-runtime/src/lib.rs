@@ -15,8 +15,11 @@ pub mod jobs;
 pub mod lifecycle;
 pub mod link_client;
 mod link_endpoint;
+pub mod link_handle;
 pub mod link_manager;
+mod link_packet_delivery;
 pub mod link_session;
+mod link_session_events;
 pub mod link_stamp;
 mod ntpath;
 pub mod platform;
@@ -30,6 +33,7 @@ pub mod rnsh;
 pub mod rpc;
 pub mod rpc_server;
 pub mod shared_instance;
+pub mod stamp_events;
 
 /// Common application-facing types for Reticulum programs.
 ///
@@ -44,13 +48,15 @@ pub mod prelude {
         RegisteredDestination, ResourceAcceptPolicy,
     };
     pub use crate::lifecycle::ShutdownSignal;
+    pub use crate::link_handle::{LinkHandle, LinkHandleError, LinkResourceHandle};
     pub use crate::link_manager::{
         DeferredAdmission, DestinationAnnounceOptions, DestinationRequest, RequestOutcome,
     };
     pub use crate::link_session::{
         LinkSession, LinkSessionChannelError, LinkSessionChannelHandle, LinkSessionCloseReason,
         LinkSessionError, LinkSessionEvent, LinkSessionHandle, LinkSessionResourceError,
-        LinkSessionResourceOffer, LinkSessionResponse, RequestOptions,
+        LinkSessionResourceOffer, LinkSessionResponse, PacketDeliveryOutcome,
+        PacketDeliveryReceipt, RequestOptions,
     };
     pub use crate::resource_source::{AutoCompress, ResourceOptions, ResourceSource};
     pub use crate::reticulum::{
@@ -58,8 +64,8 @@ pub mod prelude {
         LinkConnectOptions, OutboundPacket, PacketReceiptHandle, PacketReceiptStatus,
         RNodeReadinessError, RNodeRuntimeLookupError, RNodeRuntimeObserver, RNodeRuntimeSpawnError,
         RecalledDestination, ReceiptError, ReticulumError, ReticulumHandle, SendError, SendOptions,
-        SendResult, SpawnedRNodeRuntime, StartupRNodeRuntime, init, init_with_options,
-        init_with_options_and_rnode_startup_options,
+        SendResult, SpawnedRNodeRuntime, StartupRNodeRuntime, connect_link_on_transport, init,
+        init_with_options, init_with_options_and_rnode_startup_options,
     };
     pub use rns_identity::destination::{
         AllowPolicy, DestType, Destination, DestinationPacketError, DestinationPacketOptions,
